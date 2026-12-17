@@ -1,0 +1,4 @@
+*.exe
+logs/
+*.csv
+*.log
