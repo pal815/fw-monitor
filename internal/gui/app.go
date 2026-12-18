@@ -13,6 +13,7 @@ import (
 	"time"
 	"unsafe"
 
+	"fw-monitor/internal/browserext"
 	"fw-monitor/internal/logger"
 	"fw-monitor/internal/model"
 	"fw-monitor/internal/monitor"
@@ -32,6 +33,8 @@ const (
 	idBtnOpenLogs    = 106
 	idBtnClear       = 107
 	idBtnRelaunch    = 108
+	idBtnDiag        = 109
+	idBtnExt         = 110
 
 	idEditFilter  = 201
 	idChkExclPriv = 202
@@ -77,6 +80,8 @@ type appState struct {
 	btnExport      uintptr
 	btnOpenLogs    uintptr
 	btnClear       uintptr
+	btnDiag        uintptr
+	btnExt         uintptr
 	btnRelaunch    uintptr
 	lblFilter      uintptr
 	editFilter     uintptr
@@ -356,6 +361,8 @@ func (a *appState) createControls(hwnd uintptr) {
 	a.btnExport = makeBtn(idBtnExport, "CSV 내보내기", false)
 	a.btnOpenLogs = makeBtn(idBtnOpenLogs, "로그 폴더 열기", false)
 	a.btnClear = makeBtn(idBtnClear, "목록 지우기", false)
+	a.btnExt = makeBtn(idBtnExt, "브라우저 확장", false)
+	a.btnDiag = makeBtn(idBtnDiag, "진단", false)
 	if !a.isAdmin {
 		a.btnRelaunch = makeBtn(idBtnRelaunch, "관리자 권한 재실행", false)
 	}
@@ -434,17 +441,19 @@ func (a *appState) layoutControls(hwnd uintptr) {
 			return
 		}
 		_, _, _ = procMoveWindow.Call(ctrl, uintptr(x), uintptr(row1Y), uintptr(width), uintptr(rowH), 1)
-		x += width + 8
+		x += width + 6
 	}
-	placeBtn(a.btnStart, 110)
-	placeBtn(a.btnStop, 70)
-	placeBtn(a.btnViewLive, 125)
-	placeBtn(a.btnViewSummary, 150)
-	placeBtn(a.btnExport, 110)
-	placeBtn(a.btnOpenLogs, 115)
-	placeBtn(a.btnClear, 100)
+	placeBtn(a.btnStart, 105)
+	placeBtn(a.btnStop, 62)
+	placeBtn(a.btnViewLive, 116)
+	placeBtn(a.btnViewSummary, 140)
+	placeBtn(a.btnExport, 100)
+	placeBtn(a.btnOpenLogs, 92)
+	placeBtn(a.btnClear, 92)
+	placeBtn(a.btnExt, 102)
+	placeBtn(a.btnDiag, 62)
 	if a.btnRelaunch != 0 {
-		placeBtn(a.btnRelaunch, 150)
+		placeBtn(a.btnRelaunch, 142)
 	}
 
 	x2 := pad
@@ -504,6 +513,10 @@ func (a *appState) handleCommand(id int, code int) {
 		_, _, _ = procSendMessageW.Call(a.listView, lvmDeleteAllItems, 0, 0)
 		a.clipNotice = ""
 		a.updateStatusBar()
+	case idBtnDiag:
+		a.showDiagnostics()
+	case idBtnExt:
+		a.installBrowserExtension()
 	case idBtnRelaunch:
 		if err := winnet.RelaunchAsAdmin(""); err == nil {
 			a.stopMonitoring()
@@ -762,6 +775,7 @@ func (a *appState) drainPendingDomains() {
 			}
 		}
 	}
+	a.updateStatusBar()
 }
 
 func (a *appState) updateRowDomainCell(rowIdx int32, colIdx int32, domain string) {
@@ -976,6 +990,84 @@ func (a *appState) exportCurrentViewCSV() {
 	showMessageBox(a.hwnd, "내보내기 완료", "CSV 파일을 저장했습니다:\n"+path, mbOK|mbIconInfo)
 }
 
+func (a *appState) installBrowserExtension() {
+	extDir := filepath.Join(a.baseDir, "browser-ext")
+	if err := browserext.ExtractTo(extDir); err != nil {
+		showMessageBox(a.hwnd, "확장 파일 추출 실패", "브라우저 확장 파일을 생성하지 못했습니다:\n"+err.Error(), mbOK|mbIconError)
+		return
+	}
+	openFolder(extDir)
+	msg := fmt.Sprintf(
+		"브라우저 동반 확장 파일이 아래 폴더에 준비되었습니다.\n%s\n\n"+
+			"[Edge / Chrome 1회 등록 방법]\n"+
+			"1. 주소창에 edge://extensions (또는 chrome://extensions) 입력\n"+
+			"2. '개발자 모드' 스위치 켜기\n"+
+			"3. '압축 풀린 확장 로드(압축 해제된 확장 프로그램 로드)' 클릭 후 위 폴더 선택\n\n"+
+			"등록 후에는 Edge/Chrome에서 막히는 요청의 전체 URL, 도메인, IP가\n"+
+			"FW-Monitor 목록에 자동으로 표시되며 기존 SYN_DROP 행의 도메인도 보강됩니다.",
+		extDir,
+	)
+	showMessageBox(a.hwnd, "브라우저 확장 설치 안내", msg, mbOK|mbIconInfo)
+}
+
+func (a *appState) showDiagnostics() {
+	st := a.engine.Stats()
+	adminStr := "일반(제한 모드)"
+	if st.IsAdmin {
+		adminStr = "관리자"
+	}
+	ifList := "없음"
+	if len(st.ActiveInterfaces) > 0 {
+		ifList = strings.Join(st.ActiveInterfaces, ", ")
+	}
+	etwStr := "비활성"
+	if st.ETWActive {
+		etwStr = fmt.Sprintf("활성 (수신 이벤트 %d건, 매핑 %d건)", st.ETWEvents, st.ETWMappings)
+	} else if st.ETWError != "" {
+		etwStr = "실패 (" + st.ETWError + ")"
+	}
+	bridgeStr := "비활성"
+	if st.BridgeActive {
+		bridgeStr = fmt.Sprintf("활성 (%s — 차단 %d건, DNS %d건)", st.BridgeAddr, st.BrowserEvents, st.BrowserDNSMappings)
+	} else if st.BridgeError != "" {
+		bridgeStr = "실패 (" + st.BridgeError + ")"
+	}
+	pktNote := ""
+	if st.OutboundPkts > 0 && st.InboundPkts == 0 {
+		pktNote = "\n  ※ 인바운드 패킷이 0건입니다(Windows 방화벽에서 Raw Socket 수신 차단 가능성)."
+	}
+	msg := fmt.Sprintf(
+		"실행 권한: %s\n"+
+			"Raw Socket 인터페이스(%d개): %s\n"+
+			"패킷 캡처: 송신 %d건 / 수신 %d건%s\n"+
+			"DNS-Client ETW: %s\n"+
+			"브라우저 확장 브리지: %s\n\n"+
+			"도메인 학습 현황 (총 캐시 %d건):\n"+
+			"  - OS DNS 캐시 / hosts: %d건\n"+
+			"  - 브라우저 확장 DNS: %d건\n"+
+			"  - TLS SNI / HTTP: %d건\n"+
+			"  - QUIC (HTTP/3) SNI: %d건\n"+
+			"  - UDP 53 어시스트: %d건\n"+
+			"  - 역조회(PTR): %d건\n\n"+
+			"[Edge/Chrome 전체 URL까지 보려면]\n"+
+			"상단 '브라우저 확장' 버튼을 눌러 Edge/Chrome에 동반 확장을 1회 등록하면\n"+
+			"보안 DNS(DoH)가 켜져 있어도 차단 URL과 도메인이 즉시 표시됩니다.",
+		adminStr,
+		len(st.ActiveInterfaces), ifList,
+		st.OutboundPkts, st.InboundPkts, pktNote,
+		etwStr,
+		bridgeStr,
+		st.DomainCacheCount,
+		st.OSCacheMappings,
+		st.BrowserDNSMappings,
+		st.SNIMappings,
+		st.QUICMappings,
+		st.DNSAssistMappings,
+		st.PTRMappings,
+	)
+	showMessageBox(a.hwnd, "FW-Monitor 진단 정보", msg, mbOK|mbIconInfo)
+}
+
 func (a *appState) updateStatusBar() {
 	if a.lblStatus == 0 {
 		return
@@ -988,9 +1080,16 @@ func (a *appState) updateStatusBar() {
 	if a.autoCSV != nil {
 		csvInfo = "자동 저장: " + filepath.Base(a.autoCSV.Path())
 	}
-	text := fmt.Sprintf("%s | %s | 차단 %d건 (고유 %d건) | %s",
+	st := a.engine.Stats()
+	text := fmt.Sprintf("%s | %s | 캐시 %d건 (ETW:%d 확장:%d SNI:%d QUIC:%d PTR:%d) | 차단 %d건 (고유 %d건) | %s",
 		adminLabel,
 		a.engineStatus,
+		st.DomainCacheCount,
+		st.ETWMappings,
+		st.BrowserDNSMappings,
+		st.SNIMappings,
+		st.QUICMappings,
+		st.PTRMappings,
 		len(a.events),
 		len(a.summaryMap),
 		csvInfo,

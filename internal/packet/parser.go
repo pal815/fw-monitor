@@ -193,7 +193,12 @@ func ExtractTLSSNI(payload []byte) string {
 	if recEnd > len(payload) {
 		recEnd = len(payload)
 	}
-	hs := payload[5:recEnd]
+	return ExtractTLSSNIFromHandshake(payload[5:recEnd])
+}
+
+// ExtractTLSSNIFromHandshake extracts SNI from a TLS ClientHello handshake message
+// (without the 5-byte TLS record header, as carried inside TLS records or QUIC CRYPTO frames).
+func ExtractTLSSNIFromHandshake(hs []byte) string {
 	if len(hs) < 4 || hs[0] != 0x01 {
 		return ""
 	}
@@ -280,18 +285,27 @@ var httpMethodPrefixes = [][]byte{
 
 // ExtractHTTPHost extracts the Host header from a plain HTTP request payload.
 func ExtractHTTPHost(payload []byte) string {
+	host, _ := ExtractHTTPInfo(payload)
+	return host
+}
+
+// ExtractHTTPInfo extracts the target host and whether the request is a proxy CONNECT tunnel.
+func ExtractHTTPInfo(payload []byte) (host string, isConnect bool) {
 	if len(payload) < 8 {
-		return ""
+		return "", false
 	}
 	matched := false
 	for _, p := range httpMethodPrefixes {
 		if bytes.HasPrefix(payload, p) {
 			matched = true
+			if bytes.Equal(p, []byte("CONNECT ")) {
+				isConnect = true
+			}
 			break
 		}
 	}
 	if !matched {
-		return ""
+		return "", false
 	}
 
 	limit := len(payload)
@@ -309,19 +323,27 @@ func ExtractHTTPHost(payload []byte) string {
 			break
 		}
 		if len(line) >= 5 && strings.EqualFold(line[:5], "Host:") {
-			host := strings.TrimSpace(line[5:])
-			// Strip optional :port while preserving bracketed IPv6 if present.
-			if strings.HasPrefix(host, "[") {
-				if idx := strings.Index(host, "]"); idx != -1 {
-					host = host[1:idx]
-				}
-			} else if idx := strings.LastIndex(host, ":"); idx != -1 {
-				host = host[:idx]
-			}
-			return sanitizeHostname(host)
+			return stripHostPort(strings.TrimSpace(line[5:])), isConnect
 		}
 	}
-	return ""
+	if isConnect && len(lines) > 0 {
+		fields := strings.Fields(strings.TrimRight(lines[0], "\r"))
+		if len(fields) >= 2 {
+			return stripHostPort(fields[1]), true
+		}
+	}
+	return "", isConnect
+}
+
+func stripHostPort(host string) string {
+	if strings.HasPrefix(host, "[") {
+		if idx := strings.Index(host, "]"); idx != -1 {
+			host = host[1:idx]
+		}
+	} else if idx := strings.LastIndex(host, ":"); idx != -1 {
+		host = host[:idx]
+	}
+	return sanitizeHostname(host)
 }
 
 // ParseDNS parses a DNS message (query or response) including RFC 1035 name compression.

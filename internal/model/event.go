@@ -16,6 +16,14 @@ const (
 	ReasonDpiRst      BlockReason = "DPI_RST"
 	ReasonIcmpBlocked BlockReason = "ICMP_BLOCKED"
 	ReasonDnsBlocked  BlockReason = "DNS_BLOCKED"
+
+	ReasonBrowserTimeout BlockReason = "BROWSER_TIMEOUT"
+	ReasonBrowserRefused BlockReason = "BROWSER_REFUSED"
+	ReasonBrowserReset   BlockReason = "BROWSER_RESET"
+	ReasonBrowserTLS     BlockReason = "BROWSER_TLS_ERR"
+	ReasonBrowserDNS     BlockReason = "BROWSER_DNS_ERR"
+	ReasonBrowserProxy   BlockReason = "BROWSER_PROXY_ERR"
+	ReasonBrowserBlocked BlockReason = "BROWSER_BLOCKED"
 )
 
 // BlockEvent captures a single observed firewall block or rejection indicator.

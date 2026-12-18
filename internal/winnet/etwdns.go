@@ -5,6 +5,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"unicode/utf16"
 	"unsafe"
@@ -19,11 +20,11 @@ const (
 	eventTraceRealTimeMode     uint32 = 0x00000100
 	wnodeFlagTracedGUID        uint32 = 0x00020000
 	eventControlCodeEnable     uint32 = 1
-	traceLevelInfo             uint8  = 4
+	traceLevelVerbose          uint8  = 5
 	processTraceModeRealTime   uint32 = 0x00000100
 	processTraceModeEventRec   uint32 = 0x10000000
 	invalidProcessTraceHandle         = ^uintptr(0)
-	dnsClientKeywordOper       uint64 = 0x8000000000000000
+	dnsClientKeywordAll        uint64 = ^uint64(0)
 
 	dnsEventQueryCompleted uint16 = 3008
 	dnsEventCacheLookup    uint16 = 3018
@@ -227,12 +228,26 @@ type ETWDNSSubscriber struct {
 	sessionPtr  *uint16
 	sessionHnd  uint64
 	traceHnd    uintptr
+	logfile     eventTraceLogfileW
 	onMapping   func(ip string, domain string)
+
+	eventsTotal   atomic.Uint64
+	dnsEvents     atomic.Uint64
+	mappingsFound atomic.Uint64
 
 	mu      sync.Mutex
 	stopped bool
 	wg      sync.WaitGroup
 }
+
+// EventsTotal returns the total count of ETW records received by the callback.
+func (s *ETWDNSSubscriber) EventsTotal() uint64 { return s.eventsTotal.Load() }
+
+// DNSEvents returns the count of DNS completion/cache-lookup/response events (3008/3018/3020).
+func (s *ETWDNSSubscriber) DNSEvents() uint64 { return s.dnsEvents.Load() }
+
+// MappingsFound returns the count of IP-to-domain mappings extracted from ETW events.
+func (s *ETWDNSSubscriber) MappingsFound() uint64 { return s.mappingsFound.Load() }
 
 // StartETWDNS starts a real-time ETW trace session for Microsoft-Windows-DNS-Client.
 func StartETWDNS(onMapping func(ip string, domain string)) (*ETWDNSSubscriber, error) {
@@ -265,8 +280,8 @@ func StartETWDNS(onMapping func(ip string, domain string)) (*ETWDNSSubscriber, e
 		uintptr(sessionHandle),
 		uintptr(unsafe.Pointer(&dnsClientProviderGUID)),
 		uintptr(eventControlCodeEnable),
-		uintptr(traceLevelInfo),
-		uintptr(dnsClientKeywordOper),
+		uintptr(traceLevelVerbose),
+		uintptr(dnsClientKeywordAll),
 		0,
 		0,
 		0,
@@ -290,12 +305,12 @@ func StartETWDNS(onMapping func(ip string, domain string)) (*ETWDNSSubscriber, e
 	}
 
 	cb := syscall.NewCallback(sub.handleEventRecord)
-	logfile := eventTraceLogfileW{
+	sub.logfile = eventTraceLogfileW{
 		LoggerName:       sessionPtr,
 		ProcessTraceMode: processTraceModeRealTime | processTraceModeEventRec,
 		EventCallback:    cb,
 	}
-	traceHandle, _, _ := procOpenTraceW.Call(uintptr(unsafe.Pointer(&logfile)))
+	traceHandle, _, _ := procOpenTraceW.Call(uintptr(unsafe.Pointer(&sub.logfile)))
 	if traceHandle == invalidProcessTraceHandle || traceHandle == 0 {
 		_, _, _ = procControlTraceW.Call(
 			uintptr(sessionHandle),
@@ -320,10 +335,11 @@ func makeSessionPropertiesBuf(sessionName string) []byte {
 	props.Wnode.BufferSize = uint32(len(buf))
 	props.Wnode.ClientContext = 1 // QPC
 	props.Wnode.Flags = wnodeFlagTracedGUID
-	props.BufferSize = 64
+	props.BufferSize = 16
 	props.MinimumBuffers = 2
 	props.MaximumBuffers = 16
 	props.LogFileMode = eventTraceRealTimeMode
+	props.FlushTimer = 1
 	props.LoggerNameOffset = uint32(hdrSize)
 
 	dst := unsafe.Slice((*uint16)(unsafe.Pointer(&buf[hdrSize])), len(nameU16))
@@ -364,11 +380,13 @@ func (s *ETWDNSSubscriber) handleEventRecord(recPtr uintptr) uintptr {
 	if recPtr == 0 {
 		return 0
 	}
+	s.eventsTotal.Add(1)
 	rec := (*eventRecord)(nativePtr(recPtr))
 	eventID := rec.EventHeader.EventDescriptor.Id
 	if eventID != dnsEventQueryCompleted && eventID != dnsEventCacheLookup && eventID != dnsEventQueryResponse {
 		return 0
 	}
+	s.dnsEvents.Add(1)
 
 	qname, ok1 := tdhReadUTF16Prop(recPtr, "QueryName")
 	qresults, ok2 := tdhReadUTF16Prop(recPtr, "QueryResults")
@@ -391,6 +409,7 @@ func (s *ETWDNSSubscriber) handleEventRecord(recPtr uintptr) uintptr {
 	}
 
 	for _, ip := range ParseDNSQueryResults(qresults) {
+		s.mappingsFound.Add(1)
 		s.onMapping(ip, qname)
 	}
 	return 0

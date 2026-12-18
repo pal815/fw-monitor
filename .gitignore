@@ -1,4 +1,5 @@
 *.exe
 logs/
+browser-ext/
 *.csv
 *.log

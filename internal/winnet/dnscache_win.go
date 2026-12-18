@@ -2,11 +2,14 @@ package winnet
 
 import (
 	"bufio"
+	"context"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"fw-monitor/internal/model"
@@ -102,8 +105,18 @@ func LoadHostsFile() map[string]string {
 }
 
 // ReadWindowsDNSCache reads cached A/AAAA records from the local Windows DNS Client cache
-// using DNS_QUERY_NO_WIRE_QUERY (zero network traffic).
+// using DNS_QUERY_NO_WIRE_QUERY (zero network traffic), falling back to ipconfig /displaydns if empty.
 func ReadWindowsDNSCache() map[string]string {
+	out := readDNSCacheAPI()
+	if len(out) == 0 {
+		for ip, host := range readDisplayDNSCommand() {
+			out[ip] = host
+		}
+	}
+	return out
+}
+
+func readDNSCacheAPI() map[string]string {
 	out := make(map[string]string)
 	if err := procDnsGetCacheDataTbl.Find(); err != nil {
 		return out
@@ -112,9 +125,11 @@ func ReadWindowsDNSCache() map[string]string {
 		return out
 	}
 
-	var head uintptr
+	// DnsGetCacheDataTable expects a caller-allocated 24-byte dummy head entry
+	// and links the actual cached entries starting at head.PNext.
+	var head dnsCacheEntry
 	r1, _, _ := procDnsGetCacheDataTbl.Call(uintptr(unsafe.Pointer(&head)))
-	if r1 == 0 || head == 0 {
+	if r1 == 0 && head.PNext == 0 {
 		return out
 	}
 
@@ -125,7 +140,7 @@ func ReadWindowsDNSCache() map[string]string {
 	var items []cacheItem
 	seen := make(map[cacheItem]struct{})
 
-	cur := head
+	cur := head.PNext
 	for cur != 0 {
 		entry := (*dnsCacheEntry)(nativePtr(cur))
 		next := entry.PNext
@@ -190,6 +205,57 @@ func ReadWindowsDNSCache() map[string]string {
 			recPtr = rec.PNext
 		}
 		_, _, _ = procDnsRecordListFree.Call(pRec, dnsFreeRecordList)
+	}
+	return out
+}
+
+func readDisplayDNSCommand() map[string]string {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "ipconfig", "/displaydns")
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		HideWindow:    true,
+		CreationFlags: 0x08000000, // CREATE_NO_WINDOW
+	}
+	raw, err := cmd.Output()
+	if err != nil {
+		return nil
+	}
+	return ParseDisplayDNSOutput(string(raw))
+}
+
+// ParseDisplayDNSOutput parses `ipconfig /displaydns` text output in a locale-independent way.
+func ParseDisplayDNSOutput(text string) map[string]string {
+	out := make(map[string]string)
+	var prevLine string
+	var curHost string
+
+	sc := bufio.NewScanner(strings.NewReader(text))
+	for sc.Scan() {
+		trimmed := strings.TrimSpace(strings.TrimRight(sc.Text(), "\r"))
+		if strings.HasPrefix(trimmed, "----") {
+			if prevLine != "" && !strings.Contains(prevLine, " : ") {
+				curHost = strings.TrimSuffix(prevLine, ".")
+			}
+			prevLine = ""
+			continue
+		}
+		if curHost != "" {
+			if idx := strings.Index(trimmed, " : "); idx >= 0 {
+				val := strings.TrimSpace(trimmed[idx+3:])
+				if ip := net.ParseIP(val); ip != nil {
+					if ip4 := ip.To4(); ip4 != nil {
+						ip = ip4
+					}
+					if !model.IsAlwaysIgnoredIP(ip) {
+						out[ip.String()] = curHost
+					}
+				}
+			}
+		}
+		if trimmed != "" {
+			prevLine = trimmed
+		}
 	}
 	return out
 }

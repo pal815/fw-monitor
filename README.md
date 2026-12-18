@@ -20,7 +20,7 @@ Windows PC에서 **별도 드라이버(Npcap 등) 설치 없이 단일 실행 �
 | :--- | :--- | :--- |
 | 감지 방식 | Raw Socket(`SIO_RCVALL`) + DNS ETW + Windows TCP 테이블(`SYN_SENT`) | Windows TCP 테이블(`GetExtendedTcpTable`) + OS DNS 캐시 |
 | 감지 가능한 차단 유형 | `SYN_DROP`, `SYN_RST`, `DPI_RST`, `ICMP_BLOCKED`, `DNS_BLOCKED` | `SYN_DROP` (연결 시도 지연/타임아웃 위주) |
-| 도메인 / SNI 추출 | ETW DNS-Client + OS DNS 캐시 + `hosts` + 패시브 DNS/SNI/HTTP Host + 비동기 역조회(PTR) | OS DNS 캐시 + `hosts` + 비동기 역조회(PTR) |
+| 도메인 / SNI 추출 | ETW DNS-Client + OS DNS 캐시 + `hosts` + 멀티 세그먼트 TLS SNI + QUIC v1/v2 Initial 복호화 + DNS 쿼리 어시스트 + 비동기 역조회(PTR) | OS DNS 캐시 + `hosts` + 비동기 역조회(PTR) |
 | 권한 전환 | — | 상단 **`관리자 권한 재실행`** 버튼으로 언제든 승격 가능 |
 
 ---
@@ -45,7 +45,7 @@ Windows PC에서 **별도 드라이버(Npcap 등) 설치 없이 단일 실행 �
 flowchart LR
     subgraph L1["Layer 1: Raw Socket (관리자 권한)"]
         RS["SIO_RCVALL IPv4 패킷 캡처<br/>(10초마다 활성 NIC 재탐색)"]
-        Parser["순수 Go 패킷 파서<br/>(IPv4 / TCP / UDP / ICMP / DNS / TLS SNI / HTTP Host)"]
+        Parser["순수 Go 패킷 파서<br/>(IPv4/TCP/UDP/ICMP/DNS/멀티세그먼트 TLS SNI/QUIC v1·v2/HTTP)"]
         RS --> Parser
     end
 
@@ -93,6 +93,22 @@ flowchart LR
 - **`자동 스크롤`**: 실시간 로그 추가 시 맨 아래 행으로 자동 이동합니다.
 - **행 더블클릭 복사**: 목록의 아무 행이나 더블클릭하면 `IP:포트 (도메인)` 형식이 Windows 클립보드에 복사됩니다.
 
+### Chromium 브라우저(Edge · Chrome · WebView2) 도메인/SNI 지원
+최신 `msedge.exe`, `chrome.exe`, `msedgewebview2.exe` 환경에서도 도메인·SNI가 표시되도록 아래 처리를 포함했습니다.
+- **멀티 세그먼트 TLS `ClientHello` 재조립**: 포스트 양자 키 교환(`X25519MLKEM768`)으로 1,500바이트를 넘어 여러 TCP 패킷으로 나뉘는 TLS 1.3 `ClientHello`를 시퀀스 번호 기준으로 재조립해 SNI를 추출합니다.
+- **QUIC v1 / v2 Initial 패킷 SNI 복호화**: HTTP/3 및 브라우저 자체 DoH 연결 시 전송되는 QUIC Initial 패킷(RFC 9001 / RFC 9369)을 복호화·재조립해 SNI를 추출합니다.
+- **아웃바운드 UDP 53 쿼리 어시스트**: Windows 방화벽 정책 등으로 인바운드 Raw Socket 패킷이 드롭되는 환경에서 브라우저 내장 비동기 DNS 클라이언트의 아웃바운드 질의가 포착되면 보조 조회로 IP 매핑을 보강합니다.
+- **HTTP `CONNECT` 프록시 구분**: `CONNECT` 요청의 도메인은 해당 연결 이벤트에만 기록하고 프록시 서버 IP의 전역 DNS 캐시를 오염시키지 않습니다.
+
+### Edge / Chrome 동반 확장 (전체 URL + 도메인 보강)
+브라우저가 자체 **보안 DNS(DoH)** 를 사용하면서 TCP `SYN_DROP`으로 핸드셰이크 전에 막히거나 PTR 레코드가 없는 IP는 패킷만으로는 도메인·URL이 보이지 않습니다. 이를 해결하기 위해 초경량 Manifest V3 확장(`FW-Monitor Companion`)이 내장되어 있습니다.
+
+1. `fw-monitor.exe` 상단의 **`브라우저 확장`** 버튼을 클릭하면 실행 파일 아래 `browser-ext` 폴더가 생성되고 탐색기로 열립니다.
+2. Edge(`edge://extensions`) 또는 Chrome(`chrome://extensions`) 주소창으로 이동해 **개발자 모드**를 켭니다.
+3. **압축 풀린 확장 로드**(또는 압축 해제된 확장 프로그램 로드)를 클릭해 `browser-ext` 폴더를 선택합니다.
+4. 이후 브라우저에서 차단되는 요청은 `127.0.0.1:47891`(로컬 전용, 확장 Origin만 허용)을 통해 `BROWSER_TIMEOUT`, `BROWSER_RESET` 등 **전체 URL과 도메인**으로 즉시 기록되며, 같은 IP의 OS `SYN_DROP` 행에도 도메인이 자동 보강됩니다.
+   *(※ 내장 WebView2 앱 프로세스에는 브라우저 확장이 적용되지 않습니다.)*
+
 ---
 
 ## CLI 옵션
@@ -126,6 +142,8 @@ fw-monitor/
 │   ├── app.manifest               # Common Controls v6 + PerMonitorV2 DPI 매니페스트
 │   └── rsrc_windows_amd64.syso    # 빌드 시 임베딩되는 Windows 리소스 파일
 ├── internal/
+│   ├── bridge/                    # 127.0.0.1:47891 로컬 전용 브라우저 확장 HTTP 브리지
+│   ├── browserext/                # 내장(go:embed) Edge/Chrome Manifest V3 동반 확장
 │   ├── gui/                       # 순수 Win32 API 기반 Windows GUI 및 구조체 ABI 테스트
 │   ├── logger/                    # UTF-8 BOM 실시간 CSV 로거 및 요약 CSV 내보내기
 │   ├── model/                     # BlockEvent, SummaryEntry, IP 분류 유틸리티

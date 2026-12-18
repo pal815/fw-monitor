@@ -159,6 +159,9 @@ func TestExtractTLSSNI(t *testing.T) {
 	if got != "blocked.corp-partner.com" {
 		t.Fatalf("got SNI %q, want %q", got, "blocked.corp-partner.com")
 	}
+	if gotHS := ExtractTLSSNIFromHandshake(hello[5:]); gotHS != "blocked.corp-partner.com" {
+		t.Fatalf("got handshake SNI %q, want %q", gotHS, "blocked.corp-partner.com")
+	}
 	if ExtractTLSSNI(hello[:15]) != "" {
 		t.Fatal("expected truncated ClientHello to return empty SNI")
 	}
@@ -169,12 +172,12 @@ func TestExtractTLSSNI(t *testing.T) {
 
 func TestExtractHTTPHost(t *testing.T) {
 	req := []byte("GET /api/v1/status HTTP/1.1\r\nHost: internal.example.com:8080\r\nUser-Agent: test\r\n\r\n")
-	if got := ExtractHTTPHost(req); got != "internal.example.com" {
-		t.Fatalf("got HTTP host %q, want %q", got, "internal.example.com")
+	if got, isConn := ExtractHTTPInfo(req); got != "internal.example.com" || isConn {
+		t.Fatalf("got HTTP info (%q, %v), want (%q, false)", got, isConn, "internal.example.com")
 	}
 	connectReq := []byte("CONNECT github.com:443 HTTP/1.1\r\nHost: github.com:443\r\n\r\n")
-	if got := ExtractHTTPHost(connectReq); got != "github.com" {
-		t.Fatalf("got CONNECT host %q, want %q", got, "github.com")
+	if got, isConn := ExtractHTTPInfo(connectReq); got != "github.com" || !isConn {
+		t.Fatalf("got CONNECT info (%q, %v), want (%q, true)", got, isConn, "github.com")
 	}
 	if ExtractHTTPHost([]byte("BINARYDATA")) != "" {
 		t.Fatal("expected non-HTTP payload to return empty host")

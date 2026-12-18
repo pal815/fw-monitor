@@ -63,3 +63,44 @@ func TestSnapshotTCP(t *testing.T) {
 		t.Fatal("expected at least 1 TCP entry on Windows host")
 	}
 }
+
+func TestParseDisplayDNSOutput(t *testing.T) {
+	sample := `
+Windows IP 구성
+
+    edge.microsoft.com
+    ----------------------------------------
+    레코드 이름 . . . . . . . . . : edge.microsoft.com
+    레코드 종류 . . . . . . . . . : 5
+    TTL(Time To Live) . . . . . . : 120
+    데이터 길이 . . . . . . . . . : 8
+    섹션  . . . . . . . . . . . . : 응답
+    CNAME 레코드  . . . . . . . . : edge.microsoft.com.edgesuite.net
+
+    A(호스트) 레코드. . . . . . . : 13.107.21.200
+
+    api.github.com
+    ----------------------------------------
+    Record Name . . . . . : api.github.com
+    Record Type . . . . . : 1
+    Time To Live  . . . . : 60
+    Data Length . . . . . : 4
+    Section . . . . . . . : Answer
+    A (Host) Record . . . : 140.82.114.6
+
+    ipv6.example.com
+    ----------------------------------------
+    Record Name . . . . . : ipv6.example.com
+    AAAA Record . . . . . : 2606:2800:220:1:248:1893:25c8:1946
+`
+	got := ParseDisplayDNSOutput(sample)
+	if got["13.107.21.200"] != "edge.microsoft.com" {
+		t.Fatalf("Korean IPv4 parse failed: %+v", got)
+	}
+	if got["140.82.114.6"] != "api.github.com" {
+		t.Fatalf("English IPv4 parse failed: %+v", got)
+	}
+	if got["2606:2800:220:1:248:1893:25c8:1946"] != "ipv6.example.com" {
+		t.Fatalf("IPv6 parse failed: %+v", got)
+	}
+}

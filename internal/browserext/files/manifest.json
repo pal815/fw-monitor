@@ -1,0 +1,20 @@
+{
+  "manifest_version": 3,
+  "name": "FW-Monitor Companion",
+  "version": "0.3.0",
+  "description": "Edge/Chrome 네트워크 차단 URL 및 도메인/IP를 로컬 FW-Monitor로 전달합니다.",
+  "permissions": [
+    "webRequest"
+  ],
+  "host_permissions": [
+    "<all_urls>",
+    "http://127.0.0.1:47891/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "FW-Monitor Companion",
+    "default_popup": "popup.html"
+  }
+}

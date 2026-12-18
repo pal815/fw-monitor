@@ -2,8 +2,11 @@ package monitor
 
 import (
 	"context"
+	"encoding/hex"
 	"fmt"
 	"net"
+	"net/url"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -11,6 +14,7 @@ import (
 	"time"
 	"unsafe"
 
+	"fw-monitor/internal/bridge"
 	"fw-monitor/internal/model"
 	"fw-monitor/internal/packet"
 	"fw-monitor/internal/winnet"
@@ -25,9 +29,15 @@ const (
 	defaultDnsTimeout       = 3500 * time.Millisecond
 	defaultDedupWindow      = 5 * time.Second
 	flowStaleTTL            = 15 * time.Second
+	tlsReassemblyBufCap     = 8192
+	quicFlowTTL             = 5 * time.Second
 	ptrCooldown             = 30 * time.Minute
 	ptrLookupTimeout        = 1500 * time.Millisecond
 	ptrWorkers              = 4
+	dnsAssistDelay          = 200 * time.Millisecond
+	dnsAssistCooldown       = 5 * time.Minute
+	dnsAssistTimeout        = 1500 * time.Millisecond
+	dnsAssistWorkers        = 2
 )
 
 type flowState uint8
@@ -57,6 +67,18 @@ type tcpFlow struct {
 	pid            uint32
 	procName       string
 	procPath       string
+	tlsBaseSeq     uint32
+	tlsHasBase     bool
+	tlsBuf         []byte
+	tlsMaxEnd      int
+	sniExtracted   bool
+}
+
+type quicCryptoAsm struct {
+	buf      []byte
+	maxEnd   int
+	lastSeen time.Time
+	done     bool
 }
 
 type dnsKey struct {
@@ -70,6 +92,7 @@ type dnsQuery struct {
 	serverIP string
 	srcPort  uint16
 	sentAt   time.Time
+	assisted bool
 }
 
 type tcpSynWatch struct {
@@ -83,6 +106,7 @@ type dedupKey struct {
 	dstIP    string
 	dstPort  uint16
 	procName string
+	domain   string
 }
 
 // Config configures the monitoring engine.
@@ -96,37 +120,78 @@ type Config struct {
 	OnDomainResolved func(ip string, domain string)
 }
 
+// EngineStats reports live runtime diagnostics for packet capture and domain sources.
+type EngineStats struct {
+	IsAdmin           bool
+	Running           bool
+	ActiveInterfaces  []string
+	OutboundPkts      uint64
+	InboundPkts       uint64
+	ETWActive         bool
+	ETWError          string
+	ETWEvents         uint64
+	ETWMappings       uint64
+	OSCacheMappings   uint64
+	SNIMappings       uint64
+	QUICMappings      uint64
+	DNSAssistMappings  uint64
+	PTRMappings        uint64
+	BridgeActive       bool
+	BridgeAddr         string
+	BridgeError        string
+	BrowserEvents      uint64
+	BrowserDNSMappings uint64
+	DomainCacheCount   int
+}
+
 // Engine monitors network traffic via Windows raw sockets and TCP table snapshots
 // in a 100% passive, read-only manner.
 type Engine struct {
-	synTimeout atomic.Int64 // nanoseconds
-	exclPriv   atomic.Bool
-	inclDNS    atomic.Bool
-	enablePTR  atomic.Bool
-	running    atomic.Bool
-	activeIfs  atomic.Int32
-	etwActive  atomic.Bool
-	isAdmin    bool
+	synTimeout         atomic.Int64 // nanoseconds
+	exclPriv           atomic.Bool
+	inclDNS            atomic.Bool
+	enablePTR          atomic.Bool
+	running            atomic.Bool
+	activeIfs          atomic.Int32
+	etwActive          atomic.Bool
+	bridgeActive       atomic.Bool
+	outboundPkts       atomic.Uint64
+	inboundPkts        atomic.Uint64
+	osCacheMappings    atomic.Uint64
+	sniMappings        atomic.Uint64
+	quicMappings       atomic.Uint64
+	dnsAssistMappings  atomic.Uint64
+	ptrMappings        atomic.Uint64
+	browserEvents      atomic.Uint64
+	browserDNSMappings atomic.Uint64
+	isAdmin            bool
+	etwErr             string
+	bridgeErr          string
 
 	onEvent  func(model.BlockEvent)
 	onStatus func(string)
 	onDomain func(ip string, domain string)
 
-	dnsCache *DNSCache
-	resolver *winnet.ProcessResolver
-	etwDNS   *winnet.ETWDNSSubscriber
+	dnsCache  *DNSCache
+	resolver  *winnet.ProcessResolver
+	etwDNS    *winnet.ETWDNSSubscriber
+	bridgeSrv *bridge.Server
 
 	tcpLookup   func(localIP string, localPort uint16, remoteIP string, remotePort uint16) (uint32, bool)
 	tcpSnapshot func() ([]winnet.TCPEntry, error)
 	ptrLookup   func(ctx context.Context, ip string) ([]string, error)
+	hostLookup  func(ctx context.Context, host string) ([]net.IPAddr, error)
 
-	mu         sync.Mutex
-	flows      map[flowKey]*tcpFlow
-	dnsPending map[dnsKey]dnsQuery
-	tcpSynMap  map[flowKey]*tcpSynWatch
-	dedupMap   map[dedupKey]time.Time
-	ptrTried   map[string]time.Time
-	ptrCh      chan string
+	mu             sync.Mutex
+	flows          map[flowKey]*tcpFlow
+	quicFlows      map[string]*quicCryptoAsm
+	dnsPending     map[dnsKey]*dnsQuery
+	tcpSynMap      map[flowKey]*tcpSynWatch
+	dedupMap       map[dedupKey]time.Time
+	ptrTried       map[string]time.Time
+	ptrCh          chan string
+	dnsAssistTried map[string]time.Time
+	dnsAssistCh    chan string
 
 	sockMu   sync.Mutex
 	sockets  map[string]syscall.Handle
@@ -149,15 +214,19 @@ func NewEngine(cfg Config) *Engine {
 		isAdmin:     winnet.IsAdmin(),
 		dnsCache:    NewDNSCache(),
 		resolver:    winnet.NewProcessResolver(),
-		tcpLookup:   winnet.LookupOwner,
-		tcpSnapshot: winnet.SnapshotTCP,
-		ptrLookup:   net.DefaultResolver.LookupAddr,
-		flows:       make(map[flowKey]*tcpFlow),
-		dnsPending:  make(map[dnsKey]dnsQuery),
-		tcpSynMap:   make(map[flowKey]*tcpSynWatch),
-		dedupMap:    make(map[dedupKey]time.Time),
-		ptrTried:    make(map[string]time.Time),
-		ptrCh:       make(chan string, 256),
+		tcpLookup:      winnet.LookupOwner,
+		tcpSnapshot:    winnet.SnapshotTCP,
+		ptrLookup:      net.DefaultResolver.LookupAddr,
+		hostLookup:     net.DefaultResolver.LookupIPAddr,
+		flows:          make(map[flowKey]*tcpFlow),
+		quicFlows:      make(map[string]*quicCryptoAsm),
+		dnsPending:     make(map[dnsKey]*dnsQuery),
+		tcpSynMap:      make(map[flowKey]*tcpSynWatch),
+		dedupMap:       make(map[dedupKey]time.Time),
+		ptrTried:       make(map[string]time.Time),
+		ptrCh:          make(chan string, 256),
+		dnsAssistTried: make(map[string]time.Time),
+		dnsAssistCh:    make(chan string, 128),
 		sockets:     make(map[string]syscall.Handle),
 		localIPs:    make(map[string]struct{}),
 	}
@@ -213,6 +282,62 @@ func (e *Engine) IsRunning() bool {
 	return e.running.Load()
 }
 
+// DomainCacheCount returns the number of IP-to-domain mappings currently cached.
+func (e *Engine) DomainCacheCount() int {
+	return e.dnsCache.Len()
+}
+
+// Stats returns a snapshot of live capture and domain-resolution diagnostics.
+func (e *Engine) Stats() EngineStats {
+	e.sockMu.Lock()
+	ifs := make([]string, 0, len(e.sockets))
+	for ip := range e.sockets {
+		ifs = append(ifs, ip)
+	}
+	e.sockMu.Unlock()
+	sort.Strings(ifs)
+
+	e.mu.Lock()
+	etwErr := e.etwErr
+	sub := e.etwDNS
+	bErr := e.bridgeErr
+	bSrv := e.bridgeSrv
+	e.mu.Unlock()
+
+	var etwEvents, etwMappings uint64
+	if sub != nil {
+		etwEvents = sub.EventsTotal()
+		etwMappings = sub.MappingsFound()
+	}
+	bAddr := bridge.DefaultAddr
+	if bSrv != nil {
+		bAddr = bSrv.Addr()
+	}
+
+	return EngineStats{
+		IsAdmin:            e.isAdmin,
+		Running:            e.running.Load(),
+		ActiveInterfaces:   ifs,
+		OutboundPkts:       e.outboundPkts.Load(),
+		InboundPkts:        e.inboundPkts.Load(),
+		ETWActive:          e.etwActive.Load(),
+		ETWError:           etwErr,
+		ETWEvents:          etwEvents,
+		ETWMappings:        etwMappings,
+		OSCacheMappings:    e.osCacheMappings.Load(),
+		SNIMappings:        e.sniMappings.Load(),
+		QUICMappings:       e.quicMappings.Load(),
+		DNSAssistMappings:  e.dnsAssistMappings.Load(),
+		PTRMappings:        e.ptrMappings.Load(),
+		BridgeActive:       e.bridgeActive.Load(),
+		BridgeAddr:         bAddr,
+		BridgeError:        bErr,
+		BrowserEvents:      e.browserEvents.Load(),
+		BrowserDNSMappings: e.browserDNSMappings.Load(),
+		DomainCacheCount:   e.dnsCache.Len(),
+	}
+}
+
 // StatusText returns a human-readable Korean status string for the engine.
 func (e *Engine) StatusText() string {
 	if !e.running.Load() {
@@ -220,7 +345,11 @@ func (e *Engine) StatusText() string {
 	}
 	n := e.ActiveInterfaces()
 	etw := e.etwActive.Load()
+	br := e.bridgeActive.Load()
 	if n == 0 && !etw && !e.isAdmin {
+		if br {
+			return "감시 중 (제한 모드: TCP 테이블 + 브라우저 확장)"
+		}
 		return "감시 중 (제한 모드: 관리자 권한 필요 — TCP 테이블만 감시)"
 	}
 	var parts []string
@@ -229,6 +358,9 @@ func (e *Engine) StatusText() string {
 	}
 	if etw {
 		parts = append(parts, "DNS ETW")
+	}
+	if br {
+		parts = append(parts, "브라우저 확장")
 	}
 	parts = append(parts, "TCP 테이블")
 	return fmt.Sprintf("감시 중 (%s)", strings.Join(parts, " + "))
@@ -250,21 +382,52 @@ func (e *Engine) Start() error {
 		e.dnsCache.PutExact(ip, domain, now)
 		e.notifyDomain(ip, domain)
 	}); err == nil {
+		e.mu.Lock()
 		e.etwDNS = sub
+		e.etwErr = ""
+		e.mu.Unlock()
 		e.etwActive.Store(true)
 	} else {
+		e.mu.Lock()
+		e.etwErr = err.Error()
+		e.mu.Unlock()
 		e.etwActive.Store(false)
+	}
+
+	srv := bridge.NewServer(
+		bridge.DefaultAddr,
+		func(p bridge.BrowserEventPayload, reason model.BlockReason) {
+			e.IngestBrowserEvent(p, reason, time.Now())
+		},
+		func(ip, host string) {
+			e.IngestBrowserDNS(ip, host, time.Now())
+		},
+	)
+	if err := srv.Start(); err == nil {
+		e.mu.Lock()
+		e.bridgeSrv = srv
+		e.bridgeErr = ""
+		e.mu.Unlock()
+		e.bridgeActive.Store(true)
+	} else {
+		e.mu.Lock()
+		e.bridgeErr = err.Error()
+		e.mu.Unlock()
+		e.bridgeActive.Store(false)
 	}
 
 	e.syncInterfaces()
 
-	e.wg.Add(4 + ptrWorkers)
+	e.wg.Add(4 + ptrWorkers + dnsAssistWorkers)
 	go e.interfaceRefreshLoop()
 	go e.dnsCacheRefreshLoop()
 	go e.tcpTableWatcherLoop()
 	go e.sweeperLoop()
 	for i := 0; i < ptrWorkers; i++ {
 		go e.ptrWorkerLoop()
+	}
+	for i := 0; i < dnsAssistWorkers; i++ {
+		go e.dnsAssistWorkerLoop()
 	}
 
 	e.notifyStatus()
@@ -281,11 +444,20 @@ func (e *Engine) Stop() {
 		if e.stopCh != nil {
 			close(e.stopCh)
 		}
-		if e.etwDNS != nil {
-			e.etwDNS.Stop()
-			e.etwDNS = nil
+		e.mu.Lock()
+		sub := e.etwDNS
+		e.etwDNS = nil
+		bSrv := e.bridgeSrv
+		e.bridgeSrv = nil
+		e.mu.Unlock()
+		if sub != nil {
+			sub.Stop()
+		}
+		if bSrv != nil {
+			bSrv.Stop()
 		}
 		e.etwActive.Store(false)
+		e.bridgeActive.Store(false)
 		e.closeAllSockets()
 		e.wg.Wait()
 		e.activeIfs.Store(0)
@@ -296,15 +468,17 @@ func (e *Engine) Stop() {
 func (e *Engine) seedOSDNS(now time.Time) {
 	for ip, host := range winnet.LoadHostsFile() {
 		e.dnsCache.PutExact(ip, host, now)
+		e.osCacheMappings.Add(1)
 	}
 	for ip, host := range winnet.ReadWindowsDNSCache() {
 		e.dnsCache.PutExact(ip, host, now)
+		e.osCacheMappings.Add(1)
 	}
 }
 
 func (e *Engine) dnsCacheRefreshLoop() {
 	defer e.wg.Done()
-	ticker := time.NewTicker(15 * time.Second)
+	ticker := time.NewTicker(20 * time.Second)
 	defer ticker.Stop()
 
 	for {
@@ -315,6 +489,7 @@ func (e *Engine) dnsCacheRefreshLoop() {
 			now := time.Now()
 			for ip, host := range winnet.ReadWindowsDNSCache() {
 				e.dnsCache.PutExact(ip, host, now)
+				e.osCacheMappings.Add(1)
 				e.notifyDomain(ip, host)
 			}
 		}
@@ -348,7 +523,29 @@ func (e *Engine) interfaceRefreshLoop() {
 		case <-e.stopCh:
 			return
 		case <-ticker.C:
-			e.syncInterfaces()
+			srv := bridge.NewServer(
+		bridge.DefaultAddr,
+		func(p bridge.BrowserEventPayload, reason model.BlockReason) {
+			e.IngestBrowserEvent(p, reason, time.Now())
+		},
+		func(ip, host string) {
+			e.IngestBrowserDNS(ip, host, time.Now())
+		},
+	)
+	if err := srv.Start(); err == nil {
+		e.mu.Lock()
+		e.bridgeSrv = srv
+		e.bridgeErr = ""
+		e.mu.Unlock()
+		e.bridgeActive.Store(true)
+	} else {
+		e.mu.Lock()
+		e.bridgeErr = err.Error()
+		e.mu.Unlock()
+		e.bridgeActive.Store(false)
+	}
+
+	e.syncInterfaces()
 		}
 	}
 }
@@ -534,6 +731,11 @@ func (e *Engine) HandlePacket(localIPs map[string]struct{}, pkt []byte, now time
 		// Either host-internal traffic (both local) or unrelated traffic (neither local).
 		return
 	}
+	if srcLocal {
+		e.outboundPkts.Add(1)
+	} else if dstLocal {
+		e.inboundPkts.Add(1)
+	}
 
 	switch ip4.Protocol {
 	case packet.ProtoTCP:
@@ -559,6 +761,8 @@ func (e *Engine) HandlePacket(localIPs map[string]struct{}, pkt []byte, now time
 			e.handleOutboundDNS(dstStr, up, now)
 		} else if dstLocal && up.SrcPort == 53 {
 			e.handleInboundDNS(srcStr, up, now)
+		} else if srcLocal && !model.IsAlwaysIgnoredIP(ip4.DstIP) && len(up.Payload) >= 24 && (up.Payload[0]&0xC0) == 0xC0 {
+			e.handleOutboundQUIC(dstStr, up.Payload, now)
 		}
 	}
 }
@@ -626,20 +830,37 @@ func (e *Engine) handleOutboundTCP(localIP string, dstIP net.IP, remoteIP string
 	}
 
 	var sni string
+	var isHTTPConnect bool
 	if len(tp.Payload) > 0 {
 		sni = packet.ExtractTLSSNI(tp.Payload)
 		if sni == "" {
-			sni = packet.ExtractHTTPHost(tp.Payload)
+			sni, isHTTPConnect = packet.ExtractHTTPInfo(tp.Payload)
 		}
-		if sni != "" {
+		if sni != "" && !isHTTPConnect {
 			e.dnsCache.PutExact(remoteIP, sni, now)
+			e.sniMappings.Add(1)
 			e.notifyDomain(remoteIP, sni)
 		}
 	}
 
 	if (tp.Flags&packet.TCPFlagACK) != 0 || len(tp.Payload) > 0 {
+		var reassembledSNI string
+		isTLSStart := len(tp.Payload) >= 2 && tp.Payload[0] == 0x16 && tp.Payload[1] == 0x03
+
 		e.mu.Lock()
-		if f, ok := e.flows[key]; ok {
+		f, ok := e.flows[key]
+		if !ok && isTLSStart {
+			f = &tcpFlow{
+				state:         stateEstablished,
+				firstSynAt:    now,
+				establishedAt: now,
+				lastActiveAt:  now,
+				domain:        e.dnsCache.Lookup(remoteIP, now),
+			}
+			e.flows[key] = f
+			ok = true
+		}
+		if ok {
 			f.lastActiveAt = now
 			// Outbound ACK or payload proves the handshake completed even if inbound SYN-ACK was missed.
 			if f.state == stateSynSent {
@@ -651,9 +872,85 @@ func (e *Engine) handleOutboundTCP(localIP string, dstIP net.IP, remoteIP string
 			}
 			if sni != "" {
 				f.domain = sni
+				f.sniExtracted = true
+				f.tlsBuf = nil
+				f.tlsHasBase = false
+			} else if len(tp.Payload) > 0 && !f.sniExtracted {
+				if !f.tlsHasBase && isTLSStart {
+					f.tlsBaseSeq = tp.Seq
+					f.tlsHasBase = true
+					f.tlsBuf = make([]byte, tlsReassemblyBufCap)
+				}
+				if f.tlsHasBase {
+					rel := int(int32(tp.Seq - f.tlsBaseSeq))
+					if rel >= 0 && rel < len(f.tlsBuf) {
+						n := copy(f.tlsBuf[rel:], tp.Payload)
+						if rel+n > f.tlsMaxEnd {
+							f.tlsMaxEnd = rel + n
+						}
+						if extracted := packet.ExtractTLSSNI(f.tlsBuf[:f.tlsMaxEnd]); extracted != "" {
+							f.domain = extracted
+							f.sniExtracted = true
+							f.tlsBuf = nil
+							f.tlsHasBase = false
+							reassembledSNI = extracted
+						}
+					}
+				}
 			}
 		}
 		e.mu.Unlock()
+
+		if reassembledSNI != "" {
+			e.dnsCache.PutExact(remoteIP, reassembledSNI, now)
+			e.sniMappings.Add(1)
+			e.notifyDomain(remoteIP, reassembledSNI)
+		}
+	}
+}
+
+func (e *Engine) handleOutboundQUIC(remoteIP string, payload []byte, now time.Time) {
+	info, ok := packet.DecryptQUICInitial(payload)
+	if !ok {
+		return
+	}
+	qkey := remoteIP + "|" + hex.EncodeToString(info.DCID)
+
+	var extracted string
+	e.mu.Lock()
+	qa, exists := e.quicFlows[qkey]
+	if !exists {
+		qa = &quicCryptoAsm{
+			buf:      make([]byte, tlsReassemblyBufCap),
+			lastSeen: now,
+		}
+		e.quicFlows[qkey] = qa
+	}
+	if !qa.done {
+		qa.lastSeen = now
+		if qa.buf == nil {
+			qa.buf = make([]byte, tlsReassemblyBufCap)
+		}
+		for _, fr := range info.CryptoFrames {
+			if fr.Offset < uint64(len(qa.buf)) {
+				n := copy(qa.buf[int(fr.Offset):], fr.Data)
+				if int(fr.Offset)+n > qa.maxEnd {
+					qa.maxEnd = int(fr.Offset) + n
+				}
+			}
+		}
+		if sni := packet.ExtractTLSSNIFromHandshake(qa.buf[:qa.maxEnd]); sni != "" {
+			qa.done = true
+			qa.buf = nil
+			extracted = sni
+		}
+	}
+	e.mu.Unlock()
+
+	if extracted != "" {
+		e.dnsCache.PutExact(remoteIP, extracted, now)
+		e.quicMappings.Add(1)
+		e.notifyDomain(remoteIP, extracted)
 	}
 }
 
@@ -827,7 +1124,7 @@ func (e *Engine) handleOutboundDNS(serverIP string, up packet.UDPPacket, now tim
 		txID:     msg.TxID,
 	}
 	e.mu.Lock()
-	e.dnsPending[k] = dnsQuery{
+	e.dnsPending[k] = &dnsQuery{
 		domain:   msg.QName,
 		serverIP: serverIP,
 		srcPort:  up.SrcPort,
@@ -1026,6 +1323,8 @@ func (e *Engine) Sweep(now time.Time) {
 	includeDNS := e.IncludeDNS()
 
 	var toEmit []model.BlockEvent
+	var assistDomains []string
+	inboundSeen := e.inboundPkts.Load() > 0
 
 	e.mu.Lock()
 	for k, f := range e.flows {
@@ -1063,10 +1362,21 @@ func (e *Engine) Sweep(now time.Time) {
 		}
 	}
 
+	for qk, qa := range e.quicFlows {
+		if now.Sub(qa.lastSeen) > quicFlowTTL {
+			delete(e.quicFlows, qk)
+		}
+	}
+
 	for dk, q := range e.dnsPending {
-		if now.Sub(q.sentAt) >= defaultDnsTimeout {
+		age := now.Sub(q.sentAt)
+		if !q.assisted && age >= dnsAssistDelay {
+			q.assisted = true
+			assistDomains = append(assistDomains, q.domain)
+		}
+		if age >= defaultDnsTimeout {
 			delete(e.dnsPending, dk)
-			if includeDNS {
+			if includeDNS && inboundSeen {
 				toEmit = append(toEmit, model.BlockEvent{
 					Timestamp: now,
 					Reason:    model.ReasonDnsBlocked,
@@ -1092,8 +1402,16 @@ func (e *Engine) Sweep(now time.Time) {
 			delete(e.ptrTried, ip)
 		}
 	}
+	for dom, triedAt := range e.dnsAssistTried {
+		if now.Sub(triedAt) > dnsAssistCooldown {
+			delete(e.dnsAssistTried, dom)
+		}
+	}
 	e.mu.Unlock()
 
+	for _, dom := range assistDomains {
+		e.requestDNSAssist(dom, now)
+	}
 	for _, ev := range toEmit {
 		e.fillProcessIfMissing(&ev)
 		e.emitEvent(ev, now)
@@ -1133,6 +1451,9 @@ func (e *Engine) emitEvent(ev model.BlockEvent, now time.Time) {
 		dstPort:  ev.DstPort,
 		procName: ev.ProcessName,
 	}
+	if ev.DstIP == "" {
+		dk.domain = ev.Domain
+	}
 
 	e.mu.Lock()
 	if lastAt, exists := e.dedupMap[dk]; exists && now.Sub(lastAt) < defaultDedupWindow {
@@ -1145,6 +1466,117 @@ func (e *Engine) emitEvent(ev model.BlockEvent, now time.Time) {
 	if e.onEvent != nil {
 		e.onEvent(ev)
 	}
+}
+
+// IngestBrowserDNS records an exact IP-to-domain mapping reported by the browser companion extension.
+func (e *Engine) IngestBrowserDNS(ip string, domain string, now time.Time) {
+	parsed := net.ParseIP(strings.TrimSpace(ip))
+	domain = strings.TrimSuffix(strings.TrimSpace(domain), ".")
+	if parsed == nil || domain == "" {
+		return
+	}
+	if ip4 := parsed.To4(); ip4 != nil {
+		parsed = ip4
+	}
+	if model.IsAlwaysIgnoredIP(parsed) {
+		return
+	}
+	ipStr := parsed.String()
+	e.dnsCache.PutExact(ipStr, domain, now)
+	e.browserDNSMappings.Add(1)
+	e.notifyDomain(ipStr, domain)
+}
+
+// IngestBrowserEvent processes a blocked request reported by the browser companion extension,
+// resolving destination IPs when needed so matching OS SYN_DROP rows are also backfilled.
+func (e *Engine) IngestBrowserEvent(p bridge.BrowserEventPayload, reason model.BlockReason, now time.Time) {
+	host := strings.TrimSuffix(strings.TrimSpace(p.Host), ".")
+	var parsedURL *url.URL
+	if p.URL != "" {
+		if u, err := url.Parse(p.URL); err == nil {
+			parsedURL = u
+			if host == "" {
+				host = strings.TrimSuffix(strings.TrimSpace(u.Hostname()), ".")
+			}
+		}
+	}
+
+	var ipStr string
+	if p.IP != "" {
+		if parsed := net.ParseIP(strings.TrimSpace(p.IP)); parsed != nil {
+			if ip4 := parsed.To4(); ip4 != nil {
+				parsed = ip4
+			}
+			if !model.IsAlwaysIgnoredIP(parsed) {
+				ipStr = parsed.String()
+			}
+		}
+	}
+
+	if ipStr != "" && host != "" {
+		e.IngestBrowserDNS(ipStr, host, now)
+	} else if ipStr == "" && host != "" && reason != model.ReasonBrowserDNS && e.hostLookup != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 800*time.Millisecond)
+		addrs, err := e.hostLookup(ctx, host)
+		cancel()
+		if err == nil {
+			for _, a := range addrs {
+				ip := a.IP
+				if ip4 := ip.To4(); ip4 != nil {
+					ip = ip4
+				}
+				if model.IsAlwaysIgnoredIP(ip) {
+					continue
+				}
+				resolved := ip.String()
+				if ipStr == "" {
+					ipStr = resolved
+				}
+				e.IngestBrowserDNS(resolved, host, now)
+			}
+		}
+	}
+
+	port := p.Port
+	proto := "HTTP"
+	if parsedURL != nil {
+		scheme := strings.ToLower(parsedURL.Scheme)
+		if scheme == "https" || scheme == "wss" {
+			proto = "HTTPS"
+			if port == 0 {
+				port = 443
+			}
+		} else if port == 0 && (scheme == "http" || scheme == "ws") {
+			port = 80
+		}
+	}
+
+	procName := strings.TrimSpace(p.Browser)
+	if procName == "" {
+		procName = "browser"
+	}
+
+	uStr := p.URL
+	if len(uStr) > 220 {
+		uStr = uStr[:217] + "..."
+	}
+	detail := fmt.Sprintf("[%s] %s", p.Error, uStr)
+	if p.Initiator != "" {
+		detail += fmt.Sprintf(" (호출: %s)", p.Initiator)
+	}
+
+	e.browserEvents.Add(1)
+	e.emitEvent(model.BlockEvent{
+		Timestamp:   now,
+		Reason:      reason,
+		Protocol:    proto,
+		DstIP:       ipStr,
+		DstPort:     port,
+		Domain:      host,
+		ProcessName: procName,
+		Source:      "browser_ext",
+		Detail:      detail,
+	}, now)
 }
 
 func (e *Engine) notifyDomain(ip string, domain string) {
@@ -1217,6 +1649,64 @@ func (e *Engine) resolvePTR(ip string) {
 	}
 	e.dnsCache.PutPTR(ip, host, now)
 	if !e.dnsCache.HasExact(ip, now) {
+		e.ptrMappings.Add(1)
 		e.notifyDomain(ip, "PTR: "+host)
+	}
+}
+
+func (e *Engine) requestDNSAssist(domain string, now time.Time) {
+	domain = strings.TrimSuffix(strings.TrimSpace(domain), ".")
+	if domain == "" {
+		return
+	}
+	e.mu.Lock()
+	if lastAt, tried := e.dnsAssistTried[domain]; tried && now.Sub(lastAt) < dnsAssistCooldown {
+		e.mu.Unlock()
+		return
+	}
+	e.dnsAssistTried[domain] = now
+	e.mu.Unlock()
+
+	select {
+	case e.dnsAssistCh <- domain:
+	default:
+	}
+}
+
+func (e *Engine) dnsAssistWorkerLoop() {
+	defer e.wg.Done()
+	for {
+		select {
+		case <-e.stopCh:
+			return
+		case domain := <-e.dnsAssistCh:
+			e.resolveDNSAssist(domain)
+		}
+	}
+}
+
+func (e *Engine) resolveDNSAssist(domain string) {
+	if e.hostLookup == nil || domain == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), dnsAssistTimeout)
+	addrs, err := e.hostLookup(ctx, domain)
+	cancel()
+	if err != nil || len(addrs) == 0 {
+		return
+	}
+	now := time.Now()
+	for _, a := range addrs {
+		ip := a.IP
+		if ip4 := ip.To4(); ip4 != nil {
+			ip = ip4
+		}
+		if model.IsAlwaysIgnoredIP(ip) {
+			continue
+		}
+		ipStr := ip.String()
+		e.dnsCache.PutExact(ipStr, domain, now)
+		e.dnsAssistMappings.Add(1)
+		e.notifyDomain(ipStr, domain)
 	}
 }

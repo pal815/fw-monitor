@@ -126,3 +126,11 @@ func (c *DNSCache) HasExact(ip string, now time.Time) bool {
 	c.mu.RUnlock()
 	return ok && !now.After(entry.expiresAt) && entry.priority >= prioExact
 }
+
+// Len returns the number of entries currently stored in the cache.
+func (c *DNSCache) Len() int {
+	c.mu.RLock()
+	n := len(c.entries)
+	c.mu.RUnlock()
+	return n
+}
