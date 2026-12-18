@@ -1,6 +1,7 @@
 package monitor
 
 import (
+	"strings"
 	"sync"
 	"time"
 )
@@ -10,12 +11,20 @@ const (
 	dnsCacheCap = 10000
 )
 
+type domainPriority uint8
+
+const (
+	prioPTR domainPriority = 1
+	prioExact domainPriority = 2
+)
+
 type dnsCacheEntry struct {
 	domain    string
+	priority  domainPriority
 	expiresAt time.Time
 }
 
-// DNSCache stores passive IP-to-domain mappings observed from DNS responses.
+// DNSCache stores IP-to-domain mappings with priority tiers (exact DNS/SNI > Reverse DNS PTR).
 type DNSCache struct {
 	mu      sync.RWMutex
 	entries map[string]dnsCacheEntry
@@ -28,39 +37,72 @@ func NewDNSCache() *DNSCache {
 	}
 }
 
-// Put records a domain mapping for ip at timestamp now.
+// Put records an exact domain mapping for ip at timestamp now.
 func (c *DNSCache) Put(ip string, domain string, now time.Time) {
+	c.PutExact(ip, domain, now)
+}
+
+// PutExact records an exact DNS/SNI/Host domain mapping, overwriting any PTR fallback.
+func (c *DNSCache) PutExact(ip string, domain string, now time.Time) {
+	domain = strings.TrimSpace(strings.TrimSuffix(domain, "."))
 	if ip == "" || domain == "" {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if len(c.entries) >= dnsCacheCap {
-		for k, v := range c.entries {
-			if now.After(v.expiresAt) {
-				delete(c.entries, k)
-			}
-		}
-		if len(c.entries) >= dnsCacheCap {
-			// Evict an arbitrary batch if still full after expiration cleanup.
-			removed := 0
-			for k := range c.entries {
-				delete(c.entries, k)
-				removed++
-				if removed >= dnsCacheCap/10 {
-					break
-				}
-			}
-		}
-	}
+	c.evictIfFullLocked(now)
 	c.entries[ip] = dnsCacheEntry{
 		domain:    domain,
+		priority:  prioExact,
 		expiresAt: now.Add(dnsCacheTTL),
 	}
 }
 
-// Lookup returns the most recent non-expired domain associated with ip.
+// PutPTR records a reverse-DNS (PTR) fallback hostname unless an exact mapping already exists.
+func (c *DNSCache) PutPTR(ip string, host string, now time.Time) {
+	host = strings.TrimSpace(strings.TrimSuffix(host, "."))
+	if ip == "" || host == "" {
+		return
+	}
+	formatted := "PTR: " + host
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if cur, ok := c.entries[ip]; ok && !now.After(cur.expiresAt) && cur.priority >= prioExact {
+		return
+	}
+	c.evictIfFullLocked(now)
+	c.entries[ip] = dnsCacheEntry{
+		domain:    formatted,
+		priority:  prioPTR,
+		expiresAt: now.Add(dnsCacheTTL),
+	}
+}
+
+func (c *DNSCache) evictIfFullLocked(now time.Time) {
+	if len(c.entries) < dnsCacheCap {
+		return
+	}
+	for k, v := range c.entries {
+		if now.After(v.expiresAt) {
+			delete(c.entries, k)
+		}
+	}
+	if len(c.entries) >= dnsCacheCap {
+		removed := 0
+		for k := range c.entries {
+			delete(c.entries, k)
+			removed++
+			if removed >= dnsCacheCap/10 {
+				break
+			}
+		}
+	}
+}
+
+// Lookup returns the most recent non-expired domain (exact or PTR) associated with ip.
 func (c *DNSCache) Lookup(ip string, now time.Time) string {
 	if ip == "" {
 		return ""
@@ -72,4 +114,15 @@ func (c *DNSCache) Lookup(ip string, now time.Time) string {
 		return ""
 	}
 	return entry.domain
+}
+
+// HasExact reports whether ip currently has a non-expired exact DNS/SNI/Host mapping.
+func (c *DNSCache) HasExact(ip string, now time.Time) bool {
+	if ip == "" {
+		return false
+	}
+	c.mu.RLock()
+	entry, ok := c.entries[ip]
+	c.mu.RUnlock()
+	return ok && !now.After(entry.expiresAt) && entry.priority >= prioExact
 }

@@ -1,8 +1,10 @@
 package monitor
 
 import (
+	"context"
 	"fmt"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -23,6 +25,9 @@ const (
 	defaultDnsTimeout       = 3500 * time.Millisecond
 	defaultDedupWindow      = 5 * time.Second
 	flowStaleTTL            = 15 * time.Second
+	ptrCooldown             = 30 * time.Minute
+	ptrLookupTimeout        = 1500 * time.Millisecond
+	ptrWorkers              = 4
 )
 
 type flowState uint8
@@ -82,11 +87,13 @@ type dedupKey struct {
 
 // Config configures the monitoring engine.
 type Config struct {
-	SynTimeout     time.Duration
-	ExcludePrivate bool
-	IncludeDNS     bool
-	OnEvent        func(model.BlockEvent)
-	OnStatus       func(string)
+	SynTimeout       time.Duration
+	ExcludePrivate   bool
+	IncludeDNS       bool
+	EnablePTR        bool
+	OnEvent          func(model.BlockEvent)
+	OnStatus         func(string)
+	OnDomainResolved func(ip string, domain string)
 }
 
 // Engine monitors network traffic via Windows raw sockets and TCP table snapshots
@@ -95,24 +102,31 @@ type Engine struct {
 	synTimeout atomic.Int64 // nanoseconds
 	exclPriv   atomic.Bool
 	inclDNS    atomic.Bool
+	enablePTR  atomic.Bool
 	running    atomic.Bool
 	activeIfs  atomic.Int32
+	etwActive  atomic.Bool
 	isAdmin    bool
 
 	onEvent  func(model.BlockEvent)
 	onStatus func(string)
+	onDomain func(ip string, domain string)
 
 	dnsCache *DNSCache
 	resolver *winnet.ProcessResolver
+	etwDNS   *winnet.ETWDNSSubscriber
 
 	tcpLookup   func(localIP string, localPort uint16, remoteIP string, remotePort uint16) (uint32, bool)
 	tcpSnapshot func() ([]winnet.TCPEntry, error)
+	ptrLookup   func(ctx context.Context, ip string) ([]string, error)
 
 	mu         sync.Mutex
 	flows      map[flowKey]*tcpFlow
 	dnsPending map[dnsKey]dnsQuery
 	tcpSynMap  map[flowKey]*tcpSynWatch
 	dedupMap   map[dedupKey]time.Time
+	ptrTried   map[string]time.Time
+	ptrCh      chan string
 
 	sockMu   sync.Mutex
 	sockets  map[string]syscall.Handle
@@ -131,21 +145,26 @@ func NewEngine(cfg Config) *Engine {
 	e := &Engine{
 		onEvent:     cfg.OnEvent,
 		onStatus:    cfg.OnStatus,
+		onDomain:    cfg.OnDomainResolved,
 		isAdmin:     winnet.IsAdmin(),
 		dnsCache:    NewDNSCache(),
 		resolver:    winnet.NewProcessResolver(),
 		tcpLookup:   winnet.LookupOwner,
 		tcpSnapshot: winnet.SnapshotTCP,
+		ptrLookup:   net.DefaultResolver.LookupAddr,
 		flows:       make(map[flowKey]*tcpFlow),
 		dnsPending:  make(map[dnsKey]dnsQuery),
 		tcpSynMap:   make(map[flowKey]*tcpSynWatch),
 		dedupMap:    make(map[dedupKey]time.Time),
+		ptrTried:    make(map[string]time.Time),
+		ptrCh:       make(chan string, 256),
 		sockets:     make(map[string]syscall.Handle),
 		localIPs:    make(map[string]struct{}),
 	}
 	e.synTimeout.Store(int64(cfg.SynTimeout))
 	e.exclPriv.Store(cfg.ExcludePrivate)
 	e.inclDNS.Store(cfg.IncludeDNS)
+	e.enablePTR.Store(cfg.EnablePTR)
 	return e
 }
 
@@ -169,6 +188,16 @@ func (e *Engine) IncludeDNS() bool {
 	return e.inclDNS.Load()
 }
 
+// SetEnablePTR updates whether asynchronous reverse-DNS (PTR) fallback is enabled.
+func (e *Engine) SetEnablePTR(v bool) {
+	e.enablePTR.Store(v)
+}
+
+// EnablePTR reports whether reverse-DNS (PTR) fallback is enabled.
+func (e *Engine) EnablePTR() bool {
+	return e.enablePTR.Load()
+}
+
 // SynTimeout returns the configured SYN timeout duration.
 func (e *Engine) SynTimeout() time.Duration {
 	return time.Duration(e.synTimeout.Load())
@@ -190,16 +219,22 @@ func (e *Engine) StatusText() string {
 		return "중지됨"
 	}
 	n := e.ActiveInterfaces()
-	if n > 0 {
-		return fmt.Sprintf("감시 중 (Raw Socket %d개 + TCP 테이블)", n)
-	}
-	if !e.isAdmin {
+	etw := e.etwActive.Load()
+	if n == 0 && !etw && !e.isAdmin {
 		return "감시 중 (제한 모드: 관리자 권한 필요 — TCP 테이블만 감시)"
 	}
-	return "감시 중 (TCP 테이블 모드 — Raw Socket 바인딩 대기)"
+	var parts []string
+	if n > 0 {
+		parts = append(parts, fmt.Sprintf("Raw Socket %d개", n))
+	}
+	if etw {
+		parts = append(parts, "DNS ETW")
+	}
+	parts = append(parts, "TCP 테이블")
+	return fmt.Sprintf("감시 중 (%s)", strings.Join(parts, " + "))
 }
 
-// Start begins passive monitoring on active interfaces and the Windows TCP table.
+// Start begins passive monitoring on active interfaces, Windows DNS ETW/cache, and TCP table.
 func (e *Engine) Start() error {
 	if e.running.Swap(true) {
 		return nil
@@ -208,18 +243,35 @@ func (e *Engine) Start() error {
 	e.stopCh = make(chan struct{})
 	e.stopOnce = sync.Once{}
 
+	e.seedOSDNS(time.Now())
+
+	if sub, err := winnet.StartETWDNS(func(ip, domain string) {
+		now := time.Now()
+		e.dnsCache.PutExact(ip, domain, now)
+		e.notifyDomain(ip, domain)
+	}); err == nil {
+		e.etwDNS = sub
+		e.etwActive.Store(true)
+	} else {
+		e.etwActive.Store(false)
+	}
+
 	e.syncInterfaces()
 
-	e.wg.Add(3)
+	e.wg.Add(4 + ptrWorkers)
 	go e.interfaceRefreshLoop()
+	go e.dnsCacheRefreshLoop()
 	go e.tcpTableWatcherLoop()
 	go e.sweeperLoop()
+	for i := 0; i < ptrWorkers; i++ {
+		go e.ptrWorkerLoop()
+	}
 
 	e.notifyStatus()
 	return nil
 }
 
-// Stop halts all packet capture and background polling goroutines cleanly.
+// Stop halts all packet capture, ETW tracing, and background polling goroutines cleanly.
 func (e *Engine) Stop() {
 	if !e.running.Load() {
 		return
@@ -229,11 +281,44 @@ func (e *Engine) Stop() {
 		if e.stopCh != nil {
 			close(e.stopCh)
 		}
+		if e.etwDNS != nil {
+			e.etwDNS.Stop()
+			e.etwDNS = nil
+		}
+		e.etwActive.Store(false)
 		e.closeAllSockets()
 		e.wg.Wait()
 		e.activeIfs.Store(0)
 		e.notifyStatus()
 	})
+}
+
+func (e *Engine) seedOSDNS(now time.Time) {
+	for ip, host := range winnet.LoadHostsFile() {
+		e.dnsCache.PutExact(ip, host, now)
+	}
+	for ip, host := range winnet.ReadWindowsDNSCache() {
+		e.dnsCache.PutExact(ip, host, now)
+	}
+}
+
+func (e *Engine) dnsCacheRefreshLoop() {
+	defer e.wg.Done()
+	ticker := time.NewTicker(15 * time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-e.stopCh:
+			return
+		case <-ticker.C:
+			now := time.Now()
+			for ip, host := range winnet.ReadWindowsDNSCache() {
+				e.dnsCache.PutExact(ip, host, now)
+				e.notifyDomain(ip, host)
+			}
+		}
+	}
 }
 
 func (e *Engine) notifyStatus() {
@@ -492,28 +577,38 @@ func (e *Engine) handleOutboundTCP(localIP string, dstIP net.IP, remoteIP string
 	isSynOnly := (tp.Flags&packet.TCPFlagSYN) != 0 && (tp.Flags&packet.TCPFlagACK) == 0
 	if isSynOnly {
 		var needPID bool
+		var needPTR bool
 		e.mu.Lock()
 		f, exists := e.flows[key]
 		if !exists {
+			dom := e.dnsCache.Lookup(remoteIP, now)
 			f = &tcpFlow{
 				state:        stateSynSent,
 				firstSynAt:   now,
 				lastActiveAt: now,
 				synCount:     1,
-				domain:       e.dnsCache.Lookup(remoteIP, now),
+				domain:       dom,
 			}
 			e.flows[key] = f
 			needPID = true
+			needPTR = (dom == "")
 		} else if f.state == stateSynSent {
 			f.synCount++
 			f.lastActiveAt = now
 			if f.pid == 0 {
 				needPID = true
 			}
+			if f.domain == "" {
+				needPTR = true
+			}
 		} else {
 			f.lastActiveAt = now
 		}
 		e.mu.Unlock()
+
+		if needPTR {
+			e.requestPTR(remoteIP, now)
+		}
 
 		if needPID {
 			if pid, ok := e.tcpLookup(localIP, tp.SrcPort, remoteIP, tp.DstPort); ok {
@@ -530,15 +625,28 @@ func (e *Engine) handleOutboundTCP(localIP string, dstIP net.IP, remoteIP string
 		return
 	}
 
+	var sni string
 	if len(tp.Payload) > 0 {
-		sni := packet.ExtractTLSSNI(tp.Payload)
+		sni = packet.ExtractTLSSNI(tp.Payload)
 		if sni == "" {
 			sni = packet.ExtractHTTPHost(tp.Payload)
 		}
+		if sni != "" {
+			e.dnsCache.PutExact(remoteIP, sni, now)
+			e.notifyDomain(remoteIP, sni)
+		}
+	}
+
+	if (tp.Flags&packet.TCPFlagACK) != 0 || len(tp.Payload) > 0 {
 		e.mu.Lock()
 		if f, ok := e.flows[key]; ok {
 			f.lastActiveAt = now
-			if f.state == stateEstablished {
+			// Outbound ACK or payload proves the handshake completed even if inbound SYN-ACK was missed.
+			if f.state == stateSynSent {
+				f.state = stateEstablished
+				f.establishedAt = now
+			}
+			if len(tp.Payload) > 0 && f.state == stateEstablished {
 				f.clientDataSent = true
 			}
 			if sni != "" {
@@ -754,7 +862,9 @@ func (e *Engine) handleInboundDNS(serverIP string, up packet.UDPPacket, now time
 
 	if msg.RCode == 0 {
 		for _, ansIP := range msg.Answers {
-			e.dnsCache.Put(ansIP.String(), domain, now)
+			ipStr := ansIP.String()
+			e.dnsCache.PutExact(ipStr, domain, now)
+			e.notifyDomain(ipStr, domain)
 		}
 		return
 	}
@@ -821,6 +931,7 @@ func (e *Engine) PollTCPTable(now time.Time) {
 	}
 
 	var toEmit []model.BlockEvent
+	var ptrTargets []string
 	e.mu.Lock()
 	for k := range e.tcpSynMap {
 		if _, ok := activeKeys[k]; !ok {
@@ -840,6 +951,9 @@ func (e *Engine) PollTCPTable(now time.Time) {
 				w.reported = true
 			}
 			e.tcpSynMap[k] = w
+			if !e.dnsCache.HasExact(k.remoteIP, now) {
+				ptrTargets = append(ptrTargets, k.remoteIP)
+			}
 			continue
 		}
 
@@ -882,6 +996,9 @@ func (e *Engine) PollTCPTable(now time.Time) {
 	}
 	e.mu.Unlock()
 
+	for _, ip := range ptrTargets {
+		e.requestPTR(ip, now)
+	}
 	for _, ev := range toEmit {
 		e.emitEvent(ev, now)
 	}
@@ -970,6 +1087,11 @@ func (e *Engine) Sweep(now time.Time) {
 			delete(e.dedupMap, dk)
 		}
 	}
+	for ip, triedAt := range e.ptrTried {
+		if now.Sub(triedAt) > ptrCooldown {
+			delete(e.ptrTried, ip)
+		}
+	}
 	e.mu.Unlock()
 
 	for _, ev := range toEmit {
@@ -998,6 +1120,13 @@ func (e *Engine) emitEvent(ev model.BlockEvent, now time.Time) {
 		}
 	}
 
+	if ev.Domain == "" {
+		ev.Domain = e.dnsCache.Lookup(ev.DstIP, now)
+	}
+	if ev.Domain == "" {
+		e.requestPTR(ev.DstIP, now)
+	}
+
 	dk := dedupKey{
 		reason:   ev.Reason,
 		dstIP:    ev.DstIP,
@@ -1015,5 +1144,79 @@ func (e *Engine) emitEvent(ev model.BlockEvent, now time.Time) {
 
 	if e.onEvent != nil {
 		e.onEvent(ev)
+	}
+}
+
+func (e *Engine) notifyDomain(ip string, domain string) {
+	if e.onDomain != nil && ip != "" && domain != "" {
+		e.onDomain(ip, domain)
+	}
+}
+
+func (e *Engine) requestPTR(ip string, now time.Time) {
+	if !e.EnablePTR() || ip == "" {
+		return
+	}
+	if parsed := net.ParseIP(ip); model.IsAlwaysIgnoredIP(parsed) {
+		return
+	}
+	if e.dnsCache.HasExact(ip, now) {
+		return
+	}
+
+	e.mu.Lock()
+	if lastAt, tried := e.ptrTried[ip]; tried && now.Sub(lastAt) < ptrCooldown {
+		e.mu.Unlock()
+		return
+	}
+	e.ptrTried[ip] = now
+	e.mu.Unlock()
+
+	select {
+	case e.ptrCh <- ip:
+	default:
+	}
+}
+
+func (e *Engine) ptrWorkerLoop() {
+	defer e.wg.Done()
+	for {
+		select {
+		case <-e.stopCh:
+			return
+		case ip := <-e.ptrCh:
+			e.resolvePTR(ip)
+		}
+	}
+}
+
+func (e *Engine) resolvePTR(ip string) {
+	if !e.EnablePTR() || e.ptrLookup == nil {
+		return
+	}
+	now := time.Now()
+	if e.dnsCache.HasExact(ip, now) {
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), ptrLookupTimeout)
+	names, err := e.ptrLookup(ctx, ip)
+	cancel()
+	if err != nil || len(names) == 0 {
+		return
+	}
+
+	host := strings.TrimSuffix(strings.TrimSpace(names[0]), ".")
+	if host == "" {
+		return
+	}
+
+	now = time.Now()
+	if e.dnsCache.HasExact(ip, now) {
+		return
+	}
+	e.dnsCache.PutPTR(ip, host, now)
+	if !e.dnsCache.HasExact(ip, now) {
+		e.notifyDomain(ip, "PTR: "+host)
 	}
 }

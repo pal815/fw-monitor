@@ -14,6 +14,23 @@ func TestStructSizes(t *testing.T) {
 	if got := unsafe.Sizeof(mibTCP6RowOwnerPID{}); got != 56 {
 		t.Fatalf("mibTCP6RowOwnerPID size = %d, want 56", got)
 	}
+	if got := unsafe.Sizeof(dnsCacheEntry{}); got != 24 {
+		t.Fatalf("dnsCacheEntry size = %d, want 24", got)
+	}
+	if got := unsafe.Sizeof(dnsRecordHeader{}); got != 32 {
+		t.Fatalf("dnsRecordHeader size = %d, want 32", got)
+	}
+}
+
+func TestLoadHostsAndWindowsDNSCache(t *testing.T) {
+	hosts := LoadHostsFile()
+	if hosts == nil {
+		t.Fatal("LoadHostsFile returned nil")
+	}
+	cache := ReadWindowsDNSCache()
+	if cache == nil {
+		t.Fatal("ReadWindowsDNSCache returned nil")
+	}
 }
 
 func TestNtohsDWORD(t *testing.T) {

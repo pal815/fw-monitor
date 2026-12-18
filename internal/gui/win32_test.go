@@ -29,3 +29,18 @@ func TestWin32StructSizesAMD64(t *testing.T) {
 		}
 	}
 }
+
+func TestShouldUpgradeDomain(t *testing.T) {
+	if !shouldUpgradeDomain("", "PTR: host.example.com") {
+		t.Error("empty should upgrade to PTR")
+	}
+	if !shouldUpgradeDomain("PTR: host.example.com", "api.example.com") {
+		t.Error("PTR should upgrade to exact domain")
+	}
+	if shouldUpgradeDomain("api.example.com", "PTR: host.example.com") {
+		t.Error("exact domain must not downgrade to PTR")
+	}
+	if shouldUpgradeDomain("api.example.com", "") {
+		t.Error("must not downgrade to empty")
+	}
+}

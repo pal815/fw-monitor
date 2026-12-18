@@ -1,6 +1,7 @@
 package monitor
 
 import (
+	"context"
 	"encoding/binary"
 	"net"
 	"testing"
@@ -325,5 +326,94 @@ func TestEngineExcludePrivateIP(t *testing.T) {
 
 	if len(events) != 1 {
 		t.Fatalf("expected private IP event when exclusion disabled, got %d", len(events))
+	}
+}
+
+func TestDNSCachePriority(t *testing.T) {
+	c := NewDNSCache()
+	t0 := time.Now()
+
+	c.PutPTR("1.2.3.4", "edge-1-2-3-4.cdn.example.net.", t0)
+	if got := c.Lookup("1.2.3.4", t0); got != "PTR: edge-1-2-3-4.cdn.example.net" {
+		t.Fatalf("got %q, want PTR prefix", got)
+	}
+	if c.HasExact("1.2.3.4", t0) {
+		t.Fatal("expected HasExact=false for PTR entry")
+	}
+
+	c.PutExact("1.2.3.4", "api.corp.com.", t0.Add(time.Second))
+	if got := c.Lookup("1.2.3.4", t0.Add(time.Second)); got != "api.corp.com" {
+		t.Fatalf("got %q, want api.corp.com", got)
+	}
+	if !c.HasExact("1.2.3.4", t0.Add(time.Second)) {
+		t.Fatal("expected HasExact=true after PutExact")
+	}
+
+	// PutPTR must NOT overwrite exact entry
+	c.PutPTR("1.2.3.4", "other.host", t0.Add(2*time.Second))
+	if got := c.Lookup("1.2.3.4", t0.Add(2*time.Second)); got != "api.corp.com" {
+		t.Fatalf("PutPTR overwrote exact entry: got %q", got)
+	}
+}
+
+func TestOutboundAckTransitionAndPassiveSNILearning(t *testing.T) {
+	var events []model.BlockEvent
+	var resolved []string
+	e := NewEngine(Config{
+		SynTimeout: 4 * time.Second,
+		IncludeDNS: true,
+		OnEvent:    func(ev model.BlockEvent) { events = append(events, ev) },
+		OnDomainResolved: func(ip, domain string) {
+			resolved = append(resolved, ip+"="+domain)
+		},
+	})
+	e.tcpLookup = func(string, uint16, string, uint16) (uint32, bool) { return 0, false }
+
+	localIP := net.IPv4(10, 20, 30, 40)
+	targetIP := net.IPv4(203, 0, 113, 50)
+	localSet := map[string]struct{}{localIP.String(): {}}
+	t0 := time.Date(2026, 12, 18, 10, 0, 0, 0, time.Local)
+
+	// 1. Outbound SYN, inbound SYN-ACK was missed (e.g., Windows Firewall dropped inbound on raw socket),
+	//    then outbound ACK + TLS ClientHello is observed.
+	e.HandlePacket(localSet, buildIPv4TCPPacket(localIP, targetIP, 56000, 443, packet.TCPFlagSYN, nil), t0)
+	e.HandlePacket(localSet, buildIPv4TCPPacket(localIP, targetIP, 56000, 443, packet.TCPFlagPSH|packet.TCPFlagACK, buildTLSClientHello("sni.learned.example.com")), t0.Add(20*time.Millisecond))
+
+	// Sweep after timeout -> must NOT emit false SYN_DROP because outbound ACK transitioned state to Established!
+	e.Sweep(t0.Add(5 * time.Second))
+	if len(events) != 0 {
+		t.Fatalf("expected 0 SYN_DROP when outbound ACK/payload observed, got %+v", events)
+	}
+
+	// 2. Also verify SNI learned passively into dnsCache even for a flow without prior SYN
+	otherIP := net.IPv4(203, 0, 113, 51)
+	e.HandlePacket(localSet, buildIPv4TCPPacket(localIP, otherIP, 56001, 443, packet.TCPFlagPSH|packet.TCPFlagACK, buildTLSClientHello("nosyn.example.com")), t0)
+	if got := e.dnsCache.Lookup(otherIP.String(), t0); got != "nosyn.example.com" {
+		t.Fatalf("expected passive SNI in dnsCache, got %q", got)
+	}
+	if len(resolved) < 2 {
+		t.Fatalf("expected OnDomainResolved callbacks, got %v", resolved)
+	}
+}
+
+func TestAsyncPTRFallback(t *testing.T) {
+	var resolvedIP, resolvedDom string
+	e := NewEngine(Config{
+		EnablePTR: true,
+		OnDomainResolved: func(ip, domain string) {
+			resolvedIP = ip
+			resolvedDom = domain
+		},
+	})
+	e.ptrLookup = func(ctx context.Context, ip string) ([]string, error) {
+		return []string{"blocked-host.example.org."}, nil
+	}
+
+	e.resolvePTR("198.51.100.88")
+	if resolvedIP != "198.51.100.88" || resolvedDom != "PTR: blocked-host.example.org" {
+		t.Fatalf("unexpected PTR callback: ip=%q dom=%q", resolvedIP, resolvedDom)
+	}
+	if got := e.dnsCache.Lookup("198.51.100.88", time.Now()); got != "PTR: blocked-host.example.org" {
+		t.Fatalf("expected PTR cached, got %q", got)
 	}
 }

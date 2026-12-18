@@ -22,6 +22,7 @@ import (
 const (
 	wmAppEvent  = wmApp + 1
 	wmAppStatus = wmApp + 2
+	wmAppDomain = wmApp + 3
 
 	idBtnStart       = 101
 	idBtnStop        = 102
@@ -32,14 +33,20 @@ const (
 	idBtnClear       = 107
 	idBtnRelaunch    = 108
 
-	idEditFilter   = 201
-	idChkExclPriv  = 202
-	idChkInclDNS   = 203
-	idChkAutoScrl  = 204
-	idListView     = 301
-	idLabelStatus  = 401
-	idLabelFilter  = 402
+	idEditFilter  = 201
+	idChkExclPriv = 202
+	idChkInclDNS  = 203
+	idChkAutoScrl = 204
+	idChkPTR      = 205
+	idListView    = 301
+	idLabelStatus = 401
+	idLabelFilter = 402
 )
+
+type domainUpdate struct {
+	ip     string
+	domain string
+}
 
 type viewMode int
 
@@ -75,6 +82,7 @@ type appState struct {
 	editFilter     uintptr
 	chkExclPriv    uintptr
 	chkInclDNS     uintptr
+	chkPTR         uintptr
 	chkAutoScrl    uintptr
 	listView       uintptr
 	lblStatus      uintptr
@@ -82,9 +90,10 @@ type appState struct {
 	engine  *monitor.Engine
 	autoCSV *logger.AutoCSVLogger
 
-	pendingMu     sync.Mutex
-	pendingEvents []model.BlockEvent
-	pendingStatus string
+	pendingMu      sync.Mutex
+	pendingEvents  []model.BlockEvent
+	pendingDomains []domainUpdate
+	pendingStatus  string
 
 	mode           viewMode
 	colCount       int
@@ -140,11 +149,13 @@ func Run(opts Options) error {
 	}
 
 	app.engine = monitor.NewEngine(monitor.Config{
-		SynTimeout:     opts.SynTimeout,
-		ExcludePrivate: false,
-		IncludeDNS:     true,
-		OnEvent:        app.enqueueEvent,
-		OnStatus:       app.enqueueStatus,
+		SynTimeout:       opts.SynTimeout,
+		ExcludePrivate:   false,
+		IncludeDNS:       true,
+		EnablePTR:        true,
+		OnEvent:          app.enqueueEvent,
+		OnStatus:         app.enqueueStatus,
+		OnDomainResolved: app.enqueueDomainUpdate,
 	})
 	app.engineStatus = app.engine.StatusText()
 
@@ -234,6 +245,20 @@ func (a *appState) enqueueStatus(status string) {
 	}
 }
 
+func (a *appState) enqueueDomainUpdate(ip string, domain string) {
+	if ip == "" || domain == "" {
+		return
+	}
+	a.pendingMu.Lock()
+	a.pendingDomains = append(a.pendingDomains, domainUpdate{ip: ip, domain: domain})
+	hwnd := a.hwnd
+	a.pendingMu.Unlock()
+
+	if hwnd != 0 {
+		_, _, _ = procPostMessageW.Call(hwnd, wmAppDomain, 0, 0)
+	}
+}
+
 func (a *appState) wndProc(hwnd uintptr, message uint32, wParam uintptr, lParam uintptr) uintptr {
 	switch message {
 	case 0x0001: // WM_CREATE
@@ -258,6 +283,10 @@ func (a *appState) wndProc(hwnd uintptr, message uint32, wParam uintptr, lParam 
 
 	case wmAppEvent:
 		a.drainPendingEvents()
+		return 0
+
+	case wmAppDomain:
+		a.drainPendingDomains()
 		return 0
 
 	case wmAppStatus:
@@ -353,6 +382,7 @@ func (a *appState) createControls(hwnd uintptr) {
 
 	a.chkExclPriv = makeCheck(idChkExclPriv, "사설 IP 제외 (10/172.16/192.168)", false)
 	a.chkInclDNS = makeCheck(idChkInclDNS, "DNS 차단 포함", true)
+	a.chkPTR = makeCheck(idChkPTR, "역조회(PTR) 사용", true)
 	a.chkAutoScrl = makeCheck(idChkAutoScrl, "자동 스크롤", true)
 
 	a.listView, _, _ = procCreateWindowExW.Call(
@@ -420,13 +450,15 @@ func (a *appState) layoutControls(hwnd uintptr) {
 	x2 := pad
 	_, _, _ = procMoveWindow.Call(a.lblFilter, uintptr(x2), uintptr(row2Y), 72, uintptr(row2H), 1)
 	x2 += 76
-	_, _, _ = procMoveWindow.Call(a.editFilter, uintptr(x2), uintptr(row2Y), 260, uintptr(row2H), 1)
-	x2 += 272
-	_, _, _ = procMoveWindow.Call(a.chkExclPriv, uintptr(x2), uintptr(row2Y), 245, uintptr(row2H), 1)
-	x2 += 252
-	_, _, _ = procMoveWindow.Call(a.chkInclDNS, uintptr(x2), uintptr(row2Y), 125, uintptr(row2H), 1)
-	x2 += 132
-	_, _, _ = procMoveWindow.Call(a.chkAutoScrl, uintptr(x2), uintptr(row2Y), 110, uintptr(row2H), 1)
+	_, _, _ = procMoveWindow.Call(a.editFilter, uintptr(x2), uintptr(row2Y), 220, uintptr(row2H), 1)
+	x2 += 232
+	_, _, _ = procMoveWindow.Call(a.chkExclPriv, uintptr(x2), uintptr(row2Y), 240, uintptr(row2H), 1)
+	x2 += 248
+	_, _, _ = procMoveWindow.Call(a.chkInclDNS, uintptr(x2), uintptr(row2Y), 122, uintptr(row2H), 1)
+	x2 += 130
+	_, _, _ = procMoveWindow.Call(a.chkPTR, uintptr(x2), uintptr(row2Y), 138, uintptr(row2H), 1)
+	x2 += 146
+	_, _, _ = procMoveWindow.Call(a.chkAutoScrl, uintptr(x2), uintptr(row2Y), 105, uintptr(row2H), 1)
 
 	listY := row2Y + row2H + 8
 	listH := h - listY - statusH - 12
@@ -490,6 +522,9 @@ func (a *appState) handleCommand(id int, code int) {
 	case idChkInclDNS:
 		checked, _, _ := procSendMessageW.Call(a.chkInclDNS, bmGetCheck, 0, 0)
 		a.engine.SetIncludeDNS(checked == bstChecked)
+	case idChkPTR:
+		checked, _, _ := procSendMessageW.Call(a.chkPTR, bmGetCheck, 0, 0)
+		a.engine.SetEnablePTR(checked == bstChecked)
 	case idChkAutoScrl:
 		checked, _, _ := procSendMessageW.Call(a.chkAutoScrl, bmGetCheck, 0, 0)
 		a.autoScroll = (checked == bstChecked)
@@ -674,6 +709,74 @@ func (a *appState) drainPendingEvents() {
 	a.updateStatusBar()
 }
 
+func shouldUpgradeDomain(cur, next string) bool {
+	if next == "" || cur == next {
+		return false
+	}
+	if cur == "" {
+		return true
+	}
+	return strings.HasPrefix(cur, "PTR: ") && !strings.HasPrefix(next, "PTR: ")
+}
+
+func (a *appState) drainPendingDomains() {
+	a.pendingMu.Lock()
+	updates := a.pendingDomains
+	a.pendingDomains = nil
+	a.pendingMu.Unlock()
+
+	if len(updates) == 0 {
+		return
+	}
+
+	latest := make(map[string]string, len(updates))
+	for _, u := range updates {
+		if prev, ok := latest[u.ip]; !ok || shouldUpgradeDomain(prev, u.domain) {
+			latest[u.ip] = u.domain
+		}
+	}
+
+	for i := range a.events {
+		if next, ok := latest[a.events[i].DstIP]; ok && shouldUpgradeDomain(a.events[i].Domain, next) {
+			a.events[i].Domain = next
+		}
+	}
+	for k, s := range a.summaryMap {
+		if next, ok := latest[k.DstIP]; ok && shouldUpgradeDomain(s.Domain, next) {
+			s.Domain = next
+		}
+	}
+
+	if a.mode == viewLive {
+		for i := range a.visibleLive {
+			if next, ok := latest[a.visibleLive[i].DstIP]; ok && shouldUpgradeDomain(a.visibleLive[i].Domain, next) {
+				a.visibleLive[i].Domain = next
+				a.updateRowDomainCell(int32(i), 5, next)
+			}
+		}
+	} else {
+		for i := range a.visibleSummary {
+			if next, ok := latest[a.visibleSummary[i].DstIP]; ok && shouldUpgradeDomain(a.visibleSummary[i].Domain, next) {
+				a.visibleSummary[i].Domain = next
+				a.updateRowDomainCell(int32(i), 3, next)
+			}
+		}
+	}
+}
+
+func (a *appState) updateRowDomainCell(rowIdx int32, colIdx int32, domain string) {
+	if a.listView == 0 {
+		return
+	}
+	subItem := lvItemW{
+		Mask:     lvifText,
+		IItem:    rowIdx,
+		ISubItem: colIdx,
+		PszText:  utf16Ptr(domain),
+	}
+	_, _, _ = procSendMessageW.Call(a.listView, lvmSetItemTextW, uintptr(rowIdx), uintptr(unsafe.Pointer(&subItem)))
+}
+
 func (a *appState) recordSummary(ev model.BlockEvent) {
 	k := model.SummaryKey{
 		DstIP:    ev.DstIP,
@@ -696,7 +799,7 @@ func (a *appState) recordSummary(ev model.BlockEvent) {
 		a.summaryMap[k] = s
 	}
 	s.Count++
-	if s.Domain == "" && ev.Domain != "" {
+	if shouldUpgradeDomain(s.Domain, ev.Domain) {
 		s.Domain = ev.Domain
 	}
 	if ev.ProcessName != "" {

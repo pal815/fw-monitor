@@ -18,9 +18,9 @@ Windows PC에서 **별도 드라이버(Npcap 등) 설치 없이 단일 실행 �
 
 | 구분 | 관리자 권한 실행 (권장) | 일반 권한 실행 (제한 모드) |
 | :--- | :--- | :--- |
-| 감지 방식 | Raw Socket(`SIO_RCVALL`) + Windows TCP 테이블(`SYN_SENT`) | Windows TCP 테이블(`GetExtendedTcpTable`) 단독 감시 |
+| 감지 방식 | Raw Socket(`SIO_RCVALL`) + DNS ETW + Windows TCP 테이블(`SYN_SENT`) | Windows TCP 테이블(`GetExtendedTcpTable`) + OS DNS 캐시 |
 | 감지 가능한 차단 유형 | `SYN_DROP`, `SYN_RST`, `DPI_RST`, `ICMP_BLOCKED`, `DNS_BLOCKED` | `SYN_DROP` (연결 시도 지연/타임아웃 위주) |
-| 도메인 / SNI 추출 | 패시브 DNS 캐시 + TLS `ClientHello` SNI + HTTP `Host` | 미지원 |
+| 도메인 / SNI 추출 | ETW DNS-Client + OS DNS 캐시 + `hosts` + 패시브 DNS/SNI/HTTP Host + 비동기 역조회(PTR) | OS DNS 캐시 + `hosts` + 비동기 역조회(PTR) |
 | 권한 전환 | — | 상단 **`관리자 권한 재실행`** 버튼으로 언제든 승격 가능 |
 
 ---
@@ -49,18 +49,22 @@ flowchart LR
         RS --> Parser
     end
 
-    subgraph L2["Layer 2: Windows TCP 테이블 (500ms 주기)"]
+    subgraph L2["Layer 2: Windows TCP 테이블 & OS DNS (500ms / 15s)"]
         TCP["GetExtendedTcpTable<br/>(IPv4/IPv6 SYN_SENT 감시)"]
         Proc["PID -> 프로세스명/경로 조회<br/>(QueryFullProcessImageNameW)"]
+        ETW["DNS-Client ETW + OS DNS 캐시 + hosts<br/>(DoH/IPv6/기존 캐시 포함)"]
+        PTR["비동기 역조회 Fallback<br/>(Reverse DNS PTR)"]
         TCP --> Proc
     end
 
-    DNS["패시브 DNS 캐시<br/>(IP -> 도메인, TTL 30분)"]
+    DNS["우선순위 DNS 캐시<br/>(Exact DNS/SNI > PTR, TTL 30분)"]
     Engine["흐름 상태 머신 & 5초 중복 억제<br/>(SYN_DROP / SYN_RST / DPI_RST / ICMP / DNS)"]
-    GUI["Win32 네이티브 GUI<br/>(실시간 로그 / 요약 / 필터 / 클립보드)"]
+    GUI["Win32 네이티브 GUI<br/>(실시간 로그 / 요약 / 필터 / 실시간 도메인 보강)"]
     CSV["UTF-8 BOM CSV 자동 저장<br/>(logs/blocked_*.csv)"]
 
     Parser --> DNS
+    ETW --> DNS
+    PTR --> DNS
     Parser --> Engine
     DNS --> Engine
     Proc --> Engine
@@ -85,6 +89,7 @@ flowchart LR
 - **검색 필터**: 차단 유형, 대상 IP, 포트, 프로토콜, 도메인/SNI, 프로세스, 상세 문자열로 즉시 필터링합니다.
 - **`사설 IP 제외 (10/172.16/192.168)`**: 사내 내부 망/VLAN 간 방화벽 차단도 볼 수 있도록 **기본값은 해제**되어 있습니다. 외부 인터넷 차단만 보고 싶을 때 체크하세요.
 - **`DNS 차단 포함`**: 기본 체크 상태입니다. 사내 DNS 정책 경고를 제외하고 싶을 때 해제합니다.
+- **`역조회(PTR) 사용`**: 기본 체크 상태입니다. DNS/SNI 기록이 없는 IP에 대해 비동기 Reverse DNS(`PTR: ...`)로 호스트명을 보강하며, 추후 정확한 DNS/SNI가 확인되면 자동으로 정확한 도메인으로 갱신됩니다.
 - **`자동 스크롤`**: 실시간 로그 추가 시 맨 아래 행으로 자동 이동합니다.
 - **행 더블클릭 복사**: 목록의 아무 행이나 더블클릭하면 `IP:포트 (도메인)` 형식이 Windows 클립보드에 복사됩니다.
 
@@ -126,7 +131,7 @@ fw-monitor/
 │   ├── model/                     # BlockEvent, SummaryEntry, IP 분류 유틸리티
 │   ├── monitor/                   # Raw Socket + TCP 테이블 감시 엔진, DNS 캐시, 상태 머신
 │   ├── packet/                    # IPv4, TCP, UDP, ICMP Type 3, DNS, TLS SNI, HTTP Host 파서
-│   └── winnet/                    # Win32 토큰 권한 확인, UAC 재실행, 프로세스 조회, TCP 테이블 조회
+│   └── winnet/                    # Win32 토큰 권한 확인, UAC 재실행, 프로세스 조회, TCP 테이블, OS DNS 캐시, ETW DNS 구독
 ├── go.mod                         # Go 1.27.5 (외부 의존성 없음)
 └── README.md
 ```
